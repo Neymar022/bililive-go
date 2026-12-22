@@ -32,6 +32,8 @@ func RegisterPipelineHandlers(r *mux.Router, pm *pipeline.Manager) {
 	// 获取队列统计
 	r.HandleFunc("/pipeline/tasks/stats", makePipelineGetStatsHandler(pm)).Methods("GET")
 
+	r.HandleFunc("/pipeline/tasks/page", makePipelineTaskPageHandler(pm)).Methods("GET")
+
 	// 清除已完成的任务
 	r.HandleFunc("/pipeline/tasks/clear-completed", makePipelineClearCompletedHandler(pm)).Methods("POST")
 
@@ -102,6 +104,36 @@ func makePipelineGetStatsHandler(pm *pipeline.Manager) http.HandlerFunc {
 
 		w.Header().Set("Content-Type", "application/json")
 		json.NewEncoder(w).Encode(stats)
+	}
+}
+
+// makePipelineTaskPageHandler 仅给任务页提供摘要，原列表和详情接口保持不变。
+func makePipelineTaskPageHandler(pm *pipeline.Manager) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		q := r.URL.Query()
+		limit, offset := 20, 0
+		var err error
+		if q.Has("limit") {
+			limit, err = strconv.Atoi(q.Get("limit"))
+		}
+		if err == nil && q.Has("offset") {
+			offset, err = strconv.Atoi(q.Get("offset"))
+		}
+		if err != nil {
+			http.Error(w, pipeline.ErrInvalidTaskPage.Error(), http.StatusBadRequest)
+			return
+		}
+		page, err := pm.TaskPage(r.Context(), pipeline.PipelineStatus(q.Get("status")), limit, offset)
+		if err == pipeline.ErrInvalidTaskPage {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		if err != nil {
+			http.Error(w, "任务摘要读取失败", http.StatusInternalServerError)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		json.NewEncoder(w).Encode(page)
 	}
 }
 

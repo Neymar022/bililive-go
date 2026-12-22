@@ -290,6 +290,48 @@ func (s *SQLiteStore) DeleteTask(ctx context.Context, id int64) error {
 	return err
 }
 
+// 旧表允许空值和非数字文本。过滤会使原列表扫描失败的列，无效 JSON 仍可展示。
+var taskListRow = `record_info_json IS NOT NULL AND pipeline_config_json IS NOT NULL
+	AND initial_files_json IS NOT NULL AND current_files_json IS NOT NULL AND stage_results_json IS NOT NULL
+	AND typeof(current_stage) = 'integer' AND typeof(total_stages) = 'integer'
+	AND typeof(progress) = 'integer' AND typeof(can_retry) = 'integer'
+	AND created_at IS NOT NULL AND ` + taskDate("created_at") + " AND " + taskDate("started_at") +
+	" AND " + taskDate("completed_at") + " AND " + taskDate("not_before")
+
+// 只接收上方固定列名。普通时间检查完整值，Go 写入的时间另含时区和可选单调时钟。
+func taskDate(column string) string {
+	return fmt.Sprintf(`(%[1]s IS NULL OR (%[1]s GLOB '????-??-??*'
+		AND date(substr(%[1]s,1,10),'+0 days') = substr(%[1]s,1,10) AND (
+		datetime(%[1]s) IS NOT NULL OR
+		(substr(%[1]s,11+instr(substr(%[1]s,12),' ')) GLOB ' [-+]???? [A-Z+-]*'
+		 AND datetime(substr(%[1]s,1,10+instr(substr(%[1]s,12),' '))) IS NOT NULL))))`, column)
+}
+
+func (s *SQLiteStore) taskCounts(ctx context.Context) (map[PipelineStatus]int, error) {
+	return readTaskCounts(ctx, s.db)
+}
+
+// readTaskCounts 统计接口直接查询；分页在同一读事务内复用此查询。
+func readTaskCounts(ctx context.Context, db interface {
+	QueryContext(context.Context, string, ...any) (*sql.Rows, error)
+}) (map[PipelineStatus]int, error) {
+	rows, err := db.QueryContext(ctx, "SELECT status, COUNT(*) FROM pipeline_tasks WHERE "+taskListRow+" GROUP BY status")
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	counts := make(map[PipelineStatus]int)
+	for rows.Next() {
+		var status PipelineStatus
+		var count int
+		if err := rows.Scan(&status, &count); err != nil {
+			return nil, err
+		}
+		counts[status] = count
+	}
+	return counts, rows.Err()
+}
+
 // ListTasks 列出任务
 func (s *SQLiteStore) ListTasks(ctx context.Context, filter TaskFilter) ([]*PipelineTask, error) {
 	s.mu.RLock()

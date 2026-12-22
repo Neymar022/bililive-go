@@ -12,6 +12,7 @@ export type SSEEventType =
   | 'connected'
   | 'list_change'
   | 'rate_limit_update'
+  | 'pipeline_task_update'
   | 'update_available'
   | 'update_downloading'
   | 'update_ready'
@@ -68,7 +69,7 @@ class SSEManager {
     console.log('[SSE] Connecting...');
 
     try {
-      this.eventSource = new EventSource(`${this.baseUrl}/api/sse`);
+      this.eventSource = new EventSource(`${this.baseUrl}/api/sse?pipeline=id`);
 
       this.eventSource.onopen = () => {
         console.log('[SSE] Connected');
@@ -115,6 +116,10 @@ class SSEManager {
       // 监听 rate_limit_update 事件（强制刷新后更新频率限制信息）
       this.eventSource.addEventListener('rate_limit_update', (event: MessageEvent) => {
         this.handleMessage('rate_limit_update', event.data);
+      });
+
+      this.eventSource.addEventListener('pipeline_task_update', (event: MessageEvent) => {
+        this.handleMessage('pipeline_task_update', event.data);
       });
 
       // ==================== 程序更新事件 ====================
@@ -192,13 +197,16 @@ class SSEManager {
    * 安排重连
    */
   private scheduleReconnect(): void {
-    if (this.reconnectAttempts >= this.maxReconnectAttempts) {
+    // 任务页原有连接每 5 秒重试，退出任务页后仍遵循共享连接的退避策略。
+    const watchingTasks = Array.from(this.subscriptions.values()).some(s => s.eventType === 'pipeline_task_update');
+    if (!watchingTasks && this.reconnectAttempts >= this.maxReconnectAttempts) {
       console.error('[SSE] Max reconnect attempts reached');
       return;
     }
 
-    this.reconnectAttempts++;
-    const delay = Math.min(this.reconnectDelay * Math.pow(2, this.reconnectAttempts - 1), 30000);
+    // 任务页无限重试，不能消耗其他订阅离开任务页后的重试次数。
+    this.reconnectAttempts = watchingTasks ? 0 : this.reconnectAttempts + 1;
+    const delay = watchingTasks ? 5000 : Math.min(this.reconnectDelay * Math.pow(2, this.reconnectAttempts - 1), 30000);
     console.log(`[SSE] Reconnecting in ${delay}ms (attempt ${this.reconnectAttempts}/${this.maxReconnectAttempts})`);
 
     setTimeout(() => {
@@ -228,8 +236,8 @@ class SSEManager {
       callback,
     });
 
-    // 如果这是第一个订阅者，建立连接
-    if (this.subscriptions.size === 1 && !this.eventSource && !this.isConnecting) {
+    // 常驻订阅可能已用尽重试次数，打开任务页时允许恢复连接。
+    if ((this.subscriptions.size === 1 || eventType === 'pipeline_task_update') && !this.eventSource && !this.isConnecting) {
       this.connect();
     }
 
@@ -250,6 +258,7 @@ class SSEManager {
       console.log('[SSE] No subscribers, closing connection');
       this.eventSource.close();
       this.eventSource = null;
+      this.isConnecting = false;
       this.reconnectAttempts = 0;
     }
   }
