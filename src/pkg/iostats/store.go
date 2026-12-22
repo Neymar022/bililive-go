@@ -516,35 +516,36 @@ func (s *SQLiteStore) GetFilters(ctx context.Context) (*FiltersResponse, error) 
 
 // Cleanup 清理过期数据
 func (s *SQLiteStore) Cleanup(ctx context.Context, retentionDays int) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-
+	const batchSize = 2048
 	cutoff := time.Now().AddDate(0, 0, -retentionDays).UnixMilli()
-
-	// 清理 IO 统计数据
-	_, err := s.db.ExecContext(ctx, `DELETE FROM io_stats WHERE timestamp < ?`, cutoff)
-	if err != nil {
-		return fmt.Errorf("failed to cleanup io_stats: %w", err)
+	// 表名来自固定清单。按时间索引选取最旧的行，每轮每表只提交一批。
+	tables := []string{"io_stats", "request_status", "disk_io_stats", "memory_stats"}
+	for len(tables) > 0 {
+		pending := tables[:0]
+		for _, table := range tables {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			query := fmt.Sprintf(`DELETE FROM %[1]s WHERE id IN (
+                SELECT id FROM %[1]s WHERE timestamp < ? ORDER BY timestamp LIMIT ?
+            )`, table)
+			// 在批次之间释放写锁，让监听初始化和实时采集有机会写入。
+			s.mu.Lock()
+			result, err := s.db.ExecContext(ctx, query, cutoff, batchSize)
+			s.mu.Unlock()
+			if err != nil {
+				return fmt.Errorf("failed to cleanup %s: %w", table, err)
+			}
+			n, err := result.RowsAffected()
+			if err != nil {
+				return fmt.Errorf("failed to count deleted %s: %w", table, err)
+			}
+			if n == batchSize {
+				pending = append(pending, table)
+			}
+		}
+		tables = pending
 	}
-
-	// 清理请求状态数据
-	_, err = s.db.ExecContext(ctx, `DELETE FROM request_status WHERE timestamp < ?`, cutoff)
-	if err != nil {
-		return fmt.Errorf("failed to cleanup request_status: %w", err)
-	}
-
-	// 清理磁盘 I/O 统计数据
-	_, err = s.db.ExecContext(ctx, `DELETE FROM disk_io_stats WHERE timestamp < ?`, cutoff)
-	if err != nil {
-		return fmt.Errorf("failed to cleanup disk_io_stats: %w", err)
-	}
-
-	// 清理内存统计数据
-	_, err = s.db.ExecContext(ctx, `DELETE FROM memory_stats WHERE timestamp < ?`, cutoff)
-	if err != nil {
-		return fmt.Errorf("failed to cleanup memory_stats: %w", err)
-	}
-
 	return nil
 }
 
