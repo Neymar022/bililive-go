@@ -36,6 +36,7 @@ type Manager struct {
 	initializedRecordingRuns map[string]bool
 	taskLocks                sync.Map
 	gateMu                   sync.Mutex
+	workerControlUnavailable bool // 由 gateMu 保护，仅本次运行生效
 	scheduleMu               sync.Mutex
 	indexObserver            LibraryIndexObserver
 	libraryIndexCursor       string

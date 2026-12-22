@@ -390,13 +390,13 @@ func main() {
 	inst.PipelineManager = pipelineManager
 
 	// 本机控制不可用时仅关闭新增字幕提交，保留录制、结果领取及现有服务。
-	workerControl, controlErr := servers.StartWorkerSubmissionControl(config.AppDataPath, pipelineManager)
+	workerControl, controlErr := servers.StartConfiguredWorkerSubmissionControl(config.AppDataPath, pipelineManager)
 	if controlErr != nil {
 		if errors.Is(controlErr, servers.ErrWorkerSubmissionControlUnsupported) && !subtitle.CompletionV1Enabled() {
 			logger.Info("本平台不启用 Unix worker 控制，保留旧请求路径")
 		} else {
 			logger.WithError(controlErr).Error("本机 worker 提交控制不可用")
-			if closeErr := pipelineManager.SetWorkerSubmissions(false); closeErr != nil {
+			if closeErr := pipelineManager.BlockWorkerSubmissions(); closeErr != nil {
 				logger.WithError(closeErr).Error("无法持久关闭新增 worker 提交")
 			}
 		}
