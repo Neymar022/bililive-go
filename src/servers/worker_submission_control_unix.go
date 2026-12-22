@@ -15,6 +15,7 @@ import (
 	"syscall"
 	"time"
 
+	applog "github.com/bililive-go/bililive-go/src/log"
 	"github.com/bililive-go/bililive-go/src/pipeline"
 )
 
@@ -134,6 +135,18 @@ func syncControlDirectory(path string) error {
 	return f.Sync()
 }
 
+// StartConfiguredWorkerSubmissionControl 仅在主服务启动时读取可选的运行目录。
+func StartConfiguredWorkerSubmissionControl(appData string, manager *pipeline.Manager) (*WorkerSubmissionControl, error) {
+	// 共享媒体目录可以单独指定已有的私有运行根目录，沿用下方全部权限检查。
+	if override, set := os.LookupEnv("BILILIVE_WORKER_CONTROL_ROOT"); set {
+		if !filepath.IsAbs(override) || filepath.Clean(override) != override {
+			return nil, errors.New("worker control root must be a clean absolute path")
+		}
+		appData = override
+	}
+	return StartWorkerSubmissionControl(appData, manager)
+}
+
 // StartWorkerSubmissionControl 不改变普通 TCP router 的鉴权/路由体系。
 func StartWorkerSubmissionControl(appData string, manager *pipeline.Manager) (*WorkerSubmissionControl, error) {
 	if manager == nil || appData == "" {
@@ -249,7 +262,11 @@ func StartWorkerSubmissionControl(appData string, manager *pipeline.Manager) (*W
 	success = true
 	go func() {
 		if err := server.Serve(listener); err != nil && !errors.Is(err, http.ErrServerClosed) {
-			_ = manager.SetWorkerSubmissions(false)
+			closeErr := manager.BlockWorkerSubmissions()
+			applog.GetLogger().WithError(err).Error("本机 worker 提交控制异常退出，已停止新增提交")
+			if closeErr != nil {
+				applog.GetLogger().WithError(closeErr).Error("无法持久关闭新增 worker 提交，重启前请复核提交开关")
+			}
 		}
 	}()
 	return control, nil

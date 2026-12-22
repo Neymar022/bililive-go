@@ -30,6 +30,7 @@
 
 | Plan | Scope | Status | Source |
 |---|---|---|---|
+| [worker-control](plans/worker-control/README.md) | 字幕本机控制 | [本地验收记录](plans/worker-control/README.md#验证) | R2 |
 | [pipeline-on-demand](plans/pipeline-on-demand/README.md) | 任务统计和列表按需查询，保留完整任务契约 | [无迁移版已通过本地验收，保留 Jest 例外](plans/pipeline-on-demand/implementation-status.md) | O1-A |
 | [video-to-knowledge-lancedb](plans/video-to-knowledge-lancedb/README.md) | Bililive-go 录制/字幕/烧录产物同步到 BiliNote 与 LanceDB 知识库 | In Progress | [docs/PRD-video-to-knowledge-lancedb.md](../PRD-video-to-knowledge-lancedb.md) |
 

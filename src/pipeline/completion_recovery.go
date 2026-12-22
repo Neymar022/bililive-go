@@ -397,9 +397,25 @@ func (m *Manager) WorkerSubmissionsStatus() (map[string]any, error) {
 	}
 	return status, nil
 }
+
+// BlockWorkerSubmissions 在控制通道失效时锁定当前进程，持久化失败也不能在启动时重新放行。
+func (m *Manager) BlockWorkerSubmissions() error {
+	m.gateMu.Lock()
+	defer m.gateMu.Unlock()
+	m.workerControlUnavailable = true
+	return m.setWorkerSubmissionsLocked(false)
+}
+
 func (m *Manager) SetWorkerSubmissions(accepting bool) error {
 	m.gateMu.Lock()
 	defer m.gateMu.Unlock()
+	if accepting && m.workerControlUnavailable {
+		return errors.New("worker_submission_control_unavailable")
+	}
+	return m.setWorkerSubmissionsLocked(accepting)
+}
+
+func (m *Manager) setWorkerSubmissionsLocked(accepting bool) error {
 	if !accepting {
 		subtitle.ConfigureWorkerSubmissions(false)
 	}
@@ -431,12 +447,14 @@ func (m *Manager) SetWorkerSubmissions(accepting bool) error {
 	return nil
 }
 func (m *Manager) restoreWorkerSubmissions() error {
+	m.gateMu.Lock()
+	defer m.gateMu.Unlock()
 	status, err := m.WorkerSubmissionsStatus()
 	if err != nil {
 		subtitle.ConfigureWorkerSubmissions(false)
 		return err
 	}
-	subtitle.ConfigureWorkerSubmissions(status["configured_accepting"].(bool))
+	subtitle.ConfigureWorkerSubmissions(!m.workerControlUnavailable && status["configured_accepting"].(bool))
 	return nil
 }
 
