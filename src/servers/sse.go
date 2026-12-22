@@ -277,6 +277,7 @@ func sseHandler(w http.ResponseWriter, r *http.Request) {
 
 	// 监听客户端断开和服务器关闭
 	ctx := r.Context()
+	taskIDsOnly := r.URL.Query().Get("pipeline") == "id"
 
 	for {
 		select {
@@ -299,7 +300,12 @@ func sseHandler(w http.ResponseWriter, r *http.Request) {
 				// channel 被关闭（服务器关闭时）
 				return
 			}
-			// 序列化消息
+			// 仅对主动选择精简通知的连接省略日志，不改变其他客户端的消息。
+			if taskIDsOnly && msg.Type == SSEEventPipelineTaskUpdate {
+				if task, ok := msg.Data.(*pipeline.PipelineTask); ok && task != nil {
+					msg.Data = map[string]int64{"id": task.ID}
+				}
+			}
 			data, err := json.Marshal(msg)
 			if err != nil {
 				continue

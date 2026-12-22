@@ -14,6 +14,7 @@ import {
 } from '@ant-design/icons';
 import './index.css';
 import { mediaDisplayTitle } from '../../utils/media-display';
+import { subscribeSSE, unsubscribeSSE } from '../../utils/sse';
 
 const { Text, Paragraph } = Typography;
 const { Panel } = Collapse;
@@ -92,127 +93,175 @@ interface PipelineStats {
   cancelled_count: number;
 }
 
-interface PipelineTaskListState {
-  tasks: PipelineTask[];
-  stats: PipelineStats | null;
-  loading: boolean;
-  statusFilter: PipelineStatus | 'all';
-  expandedRowKeys: number[];
+type TaskSummary = Pick<PipelineTask, 'id' | 'status' | 'current_stage' | 'progress' | 'started_at' | 'completed_at'> & {
+  room_name: string;
+  platform: string;
+  stage_names: string[];
+};
+
+interface TaskPage {
+  tasks: TaskSummary[];
+  total: number;
+  stats: PipelineStats;
 }
 
-class PipelineTaskList extends Component<object, PipelineTaskListState> {
-  private pollInterval: ReturnType<typeof setInterval> | null = null;
-  private eventSource: EventSource | null = null;
+type StatusFilter = PipelineStatus | 'all';
 
-  constructor(props: object) {
-    super(props);
-    this.state = {
-      tasks: [],
-      stats: null,
-      loading: false,
-      statusFilter: 'all',
-      expandedRowKeys: [],
-    };
-  }
+interface PipelineTaskListState {
+  tasks: TaskSummary[];
+  stats: PipelineStats | null;
+  loading: boolean;
+  statusFilter: StatusFilter;
+  // 仅记录已展开任务的详情版本，其他任务更新时无需重新下载日志。
+  expanded: Map<number, number>;
+  page: number;
+  pageSize: number;
+  total: number;
+}
+
+interface TaskDetailProps {
+  id: number;
+  revision: number;
+  render: (task: PipelineTask) => React.ReactNode;
+}
+
+// 详情读取期间只标记有新版本，到达后再补读一次，避免频繁通知饿死慢请求。
+class TaskDetail extends Component<TaskDetailProps, { task?: PipelineTask; failed: boolean }> {
+  state: { task?: PipelineTask; failed: boolean } = { failed: false };
+  private controller = new AbortController();
+  private loading = false;
 
   componentDidMount() {
-    this.loadData();
-    // 每30秒刷新一次（有 SSE 实时更新后可以降低轮询频率）
-    this.pollInterval = setInterval(() => this.loadData(), 30000);
-    // 订阅 SSE 事件
-    this.connectSSE();
+    this.load();
+  }
+
+  componentDidUpdate(prev: TaskDetailProps) {
+    if (prev.revision !== this.props.revision) this.load();
   }
 
   componentWillUnmount() {
-    if (this.pollInterval) {
-      clearInterval(this.pollInterval);
-    }
-    if (this.eventSource) {
-      this.eventSource.close();
-    }
+    this.controller.abort();
   }
 
-  // 连接 SSE 事件源
-  connectSSE = () => {
+  load = async () => {
+    if (this.loading) return;
+    this.loading = true;
+    const { id, revision } = this.props;
+    const { signal } = this.controller;
     try {
-      this.eventSource = new EventSource('/api/sse');
-
-      // 处理 Pipeline 任务更新事件
-      this.eventSource.addEventListener('pipeline_task_update', (event) => {
-        try {
-          const data = JSON.parse(event.data);
-          if (data.data) {
-            this.handleTaskUpdate(data.data as PipelineTask);
-          }
-        } catch (error) {
-          console.error('Failed to parse pipeline task update:', error);
-        }
-      });
-
-      this.eventSource.addEventListener('connected', () => {
-        console.log('SSE connected for pipeline tasks');
-      });
-
-      this.eventSource.onerror = () => {
-        console.warn('SSE connection error, will retry...');
-        // 关闭当前连接，依赖轮询作为备用
-        if (this.eventSource) {
-          this.eventSource.close();
-          this.eventSource = null;
-        }
-        // 5秒后重连
-        setTimeout(() => this.connectSSE(), 5000);
-      };
+      const res = await fetch(`/api/pipeline/tasks/${id}`, { signal });
+      if (!res.ok) throw new Error(String(res.status));
+      const task = await res.json();
+      if (!signal.aborted) this.setState({ task, failed: false });
     } catch (error) {
-      console.error('Failed to connect SSE:', error);
+      if (!signal.aborted) this.setState({ failed: true });
+    } finally {
+      this.loading = false;
+      if (!signal.aborted && revision !== this.props.revision) this.load();
     }
   };
 
-  // 处理单个任务更新
-  handleTaskUpdate = (updatedTask: PipelineTask) => {
-    this.setState(prevState => {
-      const tasks = [...prevState.tasks];
-      const index = tasks.findIndex(t => t.id === updatedTask.id);
-      if (index >= 0) {
-        // 更新现有任务
-        tasks[index] = updatedTask;
-      } else {
-        // 添加新任务到顶部
-        tasks.unshift(updatedTask);
+  render() {
+    const { failed, task } = this.state;
+    if (failed) return <Button onClick={this.load}>任务详情读取失败，点击重试</Button>;
+    return task ? this.props.render(task) : <Text>正在加载任务详情…</Text>;
+  }
+}
+
+class PipelineTaskList extends Component<object, PipelineTaskListState> {
+  private pollInterval?: ReturnType<typeof setInterval>;
+  private refreshTimer?: ReturnType<typeof setTimeout>;
+  private subscription?: string;
+  private request?: AbortController;
+  private changedDetails = new Set<number>();
+  private mounted = false;
+
+  state: PipelineTaskListState = {
+    tasks: [], stats: null, loading: true, statusFilter: 'all', expanded: new Map(),
+    page: 1, pageSize: 20, total: 0,
+  };
+
+  componentDidMount() {
+    this.mounted = true;
+    this.loadData();
+    this.pollInterval = setInterval(() => {
+      if (!this.request) return this.loadData();
+      if (this.state.expanded.size) {
+        this.state.expanded.forEach((_, id) => this.changedDetails.add(id));
+        this.scheduleRefresh();
       }
-      return { tasks };
+    }, 30000);
+    this.subscription = subscribeSSE('*', 'pipeline_task_update', ({ data }) => {
+      if (this.state.expanded.has(data?.id)) this.changedDetails.add(data.id);
+      this.scheduleRefresh();
     });
-    // 同时刷新统计数据
-    this.loadStats();
+  }
+
+  componentWillUnmount() {
+    this.mounted = false;
+    clearInterval(this.pollInterval);
+    clearTimeout(this.refreshTimer);
+    this.request?.abort();
+    if (this.subscription) unsubscribeSSE(this.subscription);
+  }
+
+  // 事件可能同时改变排序、筛选结果和总数。合并连续通知，慢请求完成后再刷新。
+  scheduleRefresh = () => {
+    if (!this.mounted || this.refreshTimer) return;
+    this.refreshTimer = setTimeout(() => {
+      this.refreshTimer = undefined;
+      if (this.request) return this.scheduleRefresh();
+      const changed = this.changedDetails;
+      this.changedDetails = new Set();
+      this.fetchPage(changed);
+    }, 150);
   };
 
-  // 仅加载统计数据
-  loadStats = async () => {
-    try {
-      const res = await fetch('/api/pipeline/tasks/stats');
-      if (res.ok) {
-        const stats = await res.json();
-        this.setState({ stats });
-      }
-    } catch (error) {
-      console.error('Failed to load stats:', error);
-    }
+  changePage = (page: number, pageSize = this.state.pageSize, statusFilter = this.state.statusFilter) => {
+    this.request?.abort();
+    this.setState({ page, pageSize, statusFilter, tasks: [], expanded: new Map(), loading: true }, this.loadData);
   };
 
-  loadData = async () => {
-    try {
-      const [tasksRes, statsRes] = await Promise.all([
-        fetch('/api/pipeline/tasks'),
-        fetch('/api/pipeline/tasks/stats'),
-      ]);
+  changeFilter = (filter: StatusFilter) => this.changePage(1, this.state.pageSize, filter);
 
-      if (tasksRes.ok && statsRes.ok) {
-        const tasks = await tasksRes.json();
-        const stats = await statsRes.json();
-        this.setState({ tasks: tasks || [], stats, loading: false });
+  loadData = () => this.fetchPage();
+
+  fetchPage = async (changed?: Set<number>) => {
+    if (!this.mounted) return;
+    this.request?.abort();
+    const controller = new AbortController();
+    this.request = controller;
+    const { page, pageSize, statusFilter } = this.state;
+    const params = new URLSearchParams({ limit: String(pageSize), offset: String((page - 1) * pageSize) });
+    if (statusFilter !== 'all') params.set('status', statusFilter);
+    try {
+      const res = await fetch(`/api/pipeline/tasks/page?${params}`, { signal: controller.signal });
+      if (!res.ok) throw new Error(String(res.status));
+      const data: TaskPage = await res.json();
+      if (controller.signal.aborted) return;
+      // 删除或状态变化后，原末页可能已不存在。
+      const lastPage = Math.max(1, Math.ceil(data.total / pageSize));
+      if (page > lastPage) {
+        this.changePage(lastPage);
+        return;
       }
+      this.setState(prev => {
+        const expanded = new Map<number, number>();
+        for (const { id, status } of data.tasks) {
+          const version = prev.expanded.get(id);
+          if (version === undefined) continue;
+          const statusChanged = prev.tasks.find(t => t.id === id)?.status !== status;
+          expanded.set(id, !changed || changed.has(id) || statusChanged ? version + 1 : version);
+        }
+        return { ...data, loading: false, expanded };
+      });
     } catch (error) {
-      console.error('Failed to load pipeline tasks:', error);
+      if (!controller.signal.aborted) {
+        this.setState({ loading: false });
+        message.error('任务列表读取失败，请刷新重试');
+      }
+    } finally {
+      if (this.request === controller) this.request = undefined;
     }
   };
 
@@ -361,14 +410,6 @@ class PipelineTaskList extends Component<object, PipelineTaskListState> {
     }
   };
 
-  getFilteredTasks = (): PipelineTask[] => {
-    const { tasks, statusFilter } = this.state;
-    return tasks.filter(t => {
-      if (statusFilter !== 'all' && t.status !== statusFilter) return false;
-      return true;
-    });
-  };
-
   // 渲染阶段进度
   renderStageProgress = (task: PipelineTask) => {
     const stages = task.pipeline_config?.stages || [];
@@ -515,7 +556,7 @@ class PipelineTaskList extends Component<object, PipelineTaskListState> {
   };
 
   // 渲染任务详情（展开行）
-  renderTaskDetail = (task: PipelineTask) => {
+  renderTaskDetail = (task: PipelineTask, status: PipelineStatus) => {
     return (
       <div style={{ padding: '16px 20px', background: '#fafafa' }}>
         <Row gutter={[16, 16]}>
@@ -560,35 +601,36 @@ class PipelineTaskList extends Component<object, PipelineTaskListState> {
         {/* 阶段详情 */}
         {this.renderStageResults(task)}
 
-        {/* 操作按钮 */}
-        <div style={{ marginTop: 16, borderTop: '1px solid #e8e8e8', paddingTop: 12 }}>
-          <Space>
-            {task.status === 'running' && (
-              <Button danger icon={<StopOutlined />} onClick={() => this.handleCancel(task.id)}>
-                取消任务
-              </Button>
-            )}
-            {(task.status === 'failed' || task.status === 'cancelled') && task.can_retry && (
-              <Button icon={<PlayCircleOutlined />} onClick={() => this.handleRetry(task.id)}>
-                重新执行
-              </Button>
-            )}
-            {task.status !== 'running' && (
-              <Button danger icon={<DeleteOutlined />} onClick={() => this.handleDelete(task.id)}>
-                删除任务
-              </Button>
-            )}
-          </Space>
-        </div>
+        {/* 摘要与详情不同步时保留日志，避免用户按旧状态操作任务。 */}
+        {task.status !== status ? <Text>任务状态已变化，请刷新后操作</Text> : (
+          <div style={{ marginTop: 16, borderTop: '1px solid #e8e8e8', paddingTop: 12 }}>
+            <Space>
+              {task.status === 'running' && (
+                <Button danger icon={<StopOutlined />} onClick={() => this.handleCancel(task.id)}>
+                  取消任务
+                </Button>
+              )}
+              {(task.status === 'failed' || task.status === 'cancelled') && task.can_retry && (
+                <Button icon={<PlayCircleOutlined />} onClick={() => this.handleRetry(task.id)}>
+                  重新执行
+                </Button>
+              )}
+              {task.status !== 'running' && (
+                <Button danger icon={<DeleteOutlined />} onClick={() => this.handleDelete(task.id)}>
+                  删除任务
+                </Button>
+              )}
+            </Space>
+          </div>
+        )}
       </div>
     );
   };
 
   render() {
-    const { stats, loading, statusFilter, expandedRowKeys } = this.state;
-    const filteredTasks = this.getFilteredTasks();
+    const { stats, tasks, loading, statusFilter, expanded, total, page, pageSize } = this.state;
 
-    const columns: ColumnsType<PipelineTask> = [
+    const columns: ColumnsType<TaskSummary> = [
       {
         title: '开始时间',
         dataIndex: 'started_at',
@@ -607,11 +649,11 @@ class PipelineTaskList extends Component<object, PipelineTaskListState> {
         title: '直播间',
         key: 'room',
         width: 200,
-        render: (_, record: PipelineTask) => (
+        render: (_, record: TaskSummary) => (
           <span>
-            {record.record_info?.room_name || '-'}
-            {record.record_info?.platform && (
-              <Tag style={{ marginLeft: 4 }}>{record.record_info.platform}</Tag>
+            {record.room_name || '-'}
+            {record.platform && (
+              <Tag style={{ marginLeft: 4 }}>{record.platform}</Tag>
             )}
           </span>
         ),
@@ -620,14 +662,14 @@ class PipelineTaskList extends Component<object, PipelineTaskListState> {
         title: '阶段',
         key: 'stages',
         width: 150,
-        render: (_, record: PipelineTask) => {
-          const stages = record.pipeline_config?.stages?.filter(s => s.enabled !== false) || [];
+        render: (_, record: TaskSummary) => {
+          const stages = record.stage_names;
           return (
             <span>
               {record.current_stage + 1}/{stages.length}
               {stages.length > 0 && (
                 <Text type="secondary" style={{ marginLeft: 4 }}>
-                  ({this.getStageLabel(stages[Math.min(record.current_stage, stages.length - 1)]?.name)})
+                  ({this.getStageLabel(stages[Math.min(record.current_stage, stages.length - 1)])})
                 </Text>
               )}
             </span>
@@ -639,7 +681,7 @@ class PipelineTaskList extends Component<object, PipelineTaskListState> {
         dataIndex: 'progress',
         key: 'progress',
         width: 120,
-        render: (progress: number, record: PipelineTask) => (
+        render: (progress: number, record: TaskSummary) => (
           record.status === 'running' ? (
             <Progress percent={progress} size="small" />
           ) : record.status === 'completed' ? (
@@ -653,7 +695,7 @@ class PipelineTaskList extends Component<object, PipelineTaskListState> {
         title: '耗时',
         key: 'duration',
         width: 100,
-        render: (_: unknown, record: PipelineTask) => (
+        render: (_: unknown, record: TaskSummary) => (
           record.started_at ? this.formatDuration(record.started_at, record.completed_at) : '-'
         ),
       },
@@ -680,7 +722,7 @@ class PipelineTaskList extends Component<object, PipelineTaskListState> {
               </Card>
             </Col>
             <Col span={4}>
-              <Card size="small" onClick={() => this.setState({ statusFilter: 'running' })} style={{ cursor: 'pointer' }}>
+              <Card size="small" onClick={() => this.changeFilter('running')} style={{ cursor: 'pointer' }}>
                 <Statistic
                   title={<Badge status="processing" text="运行中" />}
                   value={stats.running_count}
@@ -689,7 +731,7 @@ class PipelineTaskList extends Component<object, PipelineTaskListState> {
               </Card>
             </Col>
             <Col span={4}>
-              <Card size="small" onClick={() => this.setState({ statusFilter: 'pending' })} style={{ cursor: 'pointer' }}>
+              <Card size="small" onClick={() => this.changeFilter('pending')} style={{ cursor: 'pointer' }}>
                 <Statistic
                   title={<Badge status="default" text="等待中" />}
                   value={stats.pending_count}
@@ -697,7 +739,7 @@ class PipelineTaskList extends Component<object, PipelineTaskListState> {
               </Card>
             </Col>
             <Col span={4}>
-              <Card size="small" onClick={() => this.setState({ statusFilter: 'completed' })} style={{ cursor: 'pointer' }}>
+              <Card size="small" onClick={() => this.changeFilter('completed')} style={{ cursor: 'pointer' }}>
                 <Statistic
                   title={<Badge status="success" text="已完成" />}
                   value={stats.completed_count}
@@ -706,7 +748,7 @@ class PipelineTaskList extends Component<object, PipelineTaskListState> {
               </Card>
             </Col>
             <Col span={4}>
-              <Card size="small" onClick={() => this.setState({ statusFilter: 'failed' })} style={{ cursor: 'pointer' }}>
+              <Card size="small" onClick={() => this.changeFilter('failed')} style={{ cursor: 'pointer' }}>
                 <Statistic
                   title={<Badge status="error" text="失败" />}
                   value={stats.failed_count}
@@ -715,7 +757,7 @@ class PipelineTaskList extends Component<object, PipelineTaskListState> {
               </Card>
             </Col>
             <Col span={4}>
-              <Card size="small" onClick={() => this.setState({ statusFilter: 'all' })} style={{ cursor: 'pointer' }}>
+              <Card size="small" onClick={() => this.changeFilter('all')} style={{ cursor: 'pointer' }}>
                 <Statistic
                   title="全部"
                   value={stats.running_count + stats.pending_count + stats.completed_count + stats.failed_count + stats.cancelled_count}
@@ -738,7 +780,7 @@ class PipelineTaskList extends Component<object, PipelineTaskListState> {
               <Button
                 size="small"
                 danger
-                onClick={() => this.setState({ statusFilter: 'failed' })}
+                onClick={() => this.changeFilter('failed')}
               >
                 查看失败任务
               </Button>
@@ -752,7 +794,7 @@ class PipelineTaskList extends Component<object, PipelineTaskListState> {
             <span>状态筛选:</span>
             <Select
               value={statusFilter}
-              onChange={(v) => this.setState({ statusFilter: v })}
+              onChange={(v) => this.changeFilter(v)}
               style={{ width: 100 }}
               options={[
                 { value: 'all', label: '全部' },
@@ -786,35 +828,36 @@ class PipelineTaskList extends Component<object, PipelineTaskListState> {
         {/* 任务列表 */}
         <Table
           columns={columns}
-          dataSource={filteredTasks}
+          dataSource={tasks}
           rowKey="id"
           size="small"
           expandable={{
-            expandedRowRender: this.renderTaskDetail,
-            expandedRowKeys: expandedRowKeys,
+            expandedRowRender: (record, _, __, open) => open && (
+              <TaskDetail
+                key={record.id}
+                id={record.id}
+                revision={expanded.get(record.id) ?? 0}
+                render={task => this.renderTaskDetail(task, record.status)}
+              />
+            ),
+            expandedRowKeys: Array.from(expanded.keys()),
             expandRowByClick: true,
-            expandIcon: () => null, // 隐藏展开图标
-            onExpand: (expanded, record) => {
-              this.setState({
-                expandedRowKeys: expanded
-                  ? [...expandedRowKeys, record.id]
-                  : expandedRowKeys.filter(k => k !== record.id)
+            expandIcon: () => null,
+            onExpand: (open, record) => {
+              this.setState(prev => {
+                const expanded = new Map(prev.expanded);
+                if (open) expanded.set(record.id, 0);
+                else expanded.delete(record.id);
+                return { expanded };
               });
             },
           }}
-          onRow={(record) => ({
-            onClick: () => {
-              const isExpanded = expandedRowKeys.includes(record.id);
-              this.setState({
-                expandedRowKeys: isExpanded
-                  ? expandedRowKeys.filter(k => k !== record.id)
-                  : [...expandedRowKeys, record.id]
-              });
-            },
-            style: { cursor: 'pointer' }
-          })}
+          onRow={() => ({ style: { cursor: 'pointer' } })}
           pagination={{
-            pageSize: 20,
+            current: page,
+            pageSize,
+            total,
+            onChange: (next, size) => this.changePage(size === pageSize ? next : 1, size),
             showSizeChanger: true,
             showQuickJumper: true,
             showTotal: (total) => `共 ${total} 条`,

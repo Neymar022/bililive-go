@@ -604,40 +604,38 @@ func (m *Manager) ClearCompletedTasks() (int, error) {
 	return m.store.DeleteTasksByStatus(m.ctx, PipelineStatusCompleted)
 }
 
-// GetStats 获取队列统计信息
+// GetStats 保留调度器的运行中计数，等待任务包括所有未到期任务。
 func (m *Manager) GetStats() (*ManagerStats, error) {
-	stats := &ManagerStats{
-		MaxConcurrent: m.config.MaxConcurrent,
+	if s, ok := m.store.(*SQLiteStore); ok {
+		counts, err := s.taskCounts(m.ctx)
+		if err != nil {
+			return nil, err
+		}
+		return m.statsFromCounts(counts), nil
 	}
 
-	m.mu.RLock()
-	stats.RunningCount = len(m.runningTasks)
-	m.mu.RUnlock()
-
-	// 获取各状态的任务数
+	// 自定义 Store 保留原有过滤语义，无需增加接口方法。
+	counts := make(map[PipelineStatus]int)
 	for _, status := range []PipelineStatus{
-		PipelineStatusPending,
-		PipelineStatusCompleted,
-		PipelineStatusFailed,
-		PipelineStatusCancelled,
+		PipelineStatusPending, PipelineStatusCompleted, PipelineStatusFailed, PipelineStatusCancelled,
 	} {
 		tasks, err := m.store.ListTasks(m.ctx, TaskFilter{Status: &status})
 		if err != nil {
 			return nil, err
 		}
-		switch status {
-		case PipelineStatusPending:
-			stats.PendingCount = len(tasks)
-		case PipelineStatusCompleted:
-			stats.CompletedCount = len(tasks)
-		case PipelineStatusFailed:
-			stats.FailedCount = len(tasks)
-		case PipelineStatusCancelled:
-			stats.CancelledCount = len(tasks)
-		}
+		counts[status] = len(tasks)
 	}
+	return m.statsFromCounts(counts), nil
+}
 
-	return stats, nil
+func (m *Manager) statsFromCounts(counts map[PipelineStatus]int) *ManagerStats {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return &ManagerStats{
+		MaxConcurrent: m.config.MaxConcurrent, RunningCount: len(m.runningTasks),
+		PendingCount: counts[PipelineStatusPending], CompletedCount: counts[PipelineStatusCompleted],
+		FailedCount: counts[PipelineStatusFailed], CancelledCount: counts[PipelineStatusCancelled],
+	}
 }
 
 // ManagerStats 管理器统计信息
