@@ -156,8 +156,14 @@ func (s *SQLiteStore) ClaimTask(ctx context.Context, task *PipelineTask, now tim
 	}
 	defer tx.Rollback()
 	var rawDeadline any
-	if err = tx.QueryRowContext(ctx, `SELECT not_before FROM pipeline_tasks WHERE id=? AND status='pending' AND current_stage=? AND current_files_json=?`, task.ID, task.CurrentStage, string(files)).Scan(&rawDeadline); err != nil {
+	var history sql.NullString
+	if err = tx.QueryRowContext(ctx, `SELECT not_before,stage_results_json FROM pipeline_tasks WHERE id=? AND status='pending' AND current_stage=? AND current_files_json=?`, task.ID, task.CurrentStage, string(files)).Scan(&rawDeadline, &history); err != nil {
 		return err
+	}
+	// 调度查询不带历史；领取时补齐，避免后续保存覆盖已有记录。
+	var results []StageResult
+	if history.String != "" {
+		_ = json.Unmarshal([]byte(history.String), &results)
 	}
 	deadline, err := claimDeadline(rawDeadline)
 	if err != nil {
@@ -180,6 +186,7 @@ func (s *SQLiteStore) ClaimTask(ctx context.Context, task *PipelineTask, now tim
 	}
 	task.Status = PipelineStatusRunning
 	task.StartedAt = &now
+	task.StageResults = results
 	return nil
 }
 

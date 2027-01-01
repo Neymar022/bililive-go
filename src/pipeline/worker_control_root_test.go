@@ -10,9 +10,11 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"strconv"
 	"testing"
 	"time"
 
+	"github.com/bililive-go/bililive-go/src/pipeline"
 	"github.com/bililive-go/bililive-go/src/servers"
 	"github.com/stretchr/testify/require"
 )
@@ -83,29 +85,94 @@ func TestWorkerControlExplicitRootIgnoresEnvironment(t *testing.T) {
 	require.NoDirExists(t, filepath.Join(override, "worker-submissions"))
 }
 
-// 本机控制不可用时，即使数据库写失败，启动恢复也不能按旧记录放行。
-func TestWorkerControlFailedCloseSurvivesStartup(t *testing.T) {
-	for _, op := range []string{"INSERT", "UPDATE"} {
-		t.Run(op, func(t *testing.T) {
+// 容器重启会保留可写层中的旧套接字，但文件系统设备号可能改变，标记也可能因崩溃缺失。
+func TestWorkerControlRecoversOwnStaleSocketAfterRestart(t *testing.T) {
+	for name, marker := range map[string]string{
+		"device_changed": `{"schema":1,"kind":"worker_submissions","uid":0,"device":85,"inode":177998837}`,
+		"marker_missing": "",
+	} {
+		t.Run(name, func(t *testing.T) {
 			f := newCompletionFixture(t, 1)
-			if op == "UPDATE" {
-				require.NoError(t, f.manager.SetWorkerSubmissions(true))
+			root, err := os.MkdirTemp("/tmp", "bgd-")
+			require.NoError(t, err)
+			t.Cleanup(func() { _ = os.RemoveAll(root) })
+			root, err = filepath.EvalSymlinks(root)
+			require.NoError(t, err)
+			directory := filepath.Join(root, "worker-submissions")
+			require.NoError(t, os.Mkdir(directory, 0700))
+			socket := filepath.Join(directory, "control.sock")
+			stale, err := net.ListenUnix("unix", &net.UnixAddr{Name: socket, Net: "unix"})
+			require.NoError(t, err)
+			stale.SetUnlinkOnClose(false)
+			require.NoError(t, os.Chmod(socket, 0600))
+			require.NoError(t, stale.Close())
+			if marker != "" {
+				require.NoError(t, os.WriteFile(filepath.Join(directory, ".socket-owner.json"), []byte(marker), 0600))
 			}
-			db, err := sql.Open("sqlite", f.database)
+			ctl, err := servers.StartWorkerSubmissionControl(root, f.manager)
 			require.NoError(t, err)
-			defer db.Close()
-			_, err = db.Exec("CREATE TRIGGER deny_close BEFORE " + op + " ON pipeline_library_recoveries WHEN NEW.operation_id='worker-submissions' BEGIN SELECT RAISE(ABORT,'deny close'); END")
+			defer ctl.Close(context.Background())
+			connection, err := net.DialTimeout("unix", socket, time.Second)
 			require.NoError(t, err)
-			require.ErrorContains(t, f.manager.BlockWorkerSubmissions(), "deny close")
-			_, err = db.Exec("DROP TRIGGER deny_close")
-			require.NoError(t, err)
+			require.NoError(t, connection.Close())
+		})
+	}
+}
+
+// 故障阻断只影响本次运行，不能改写操作者保存的停提设置。
+func TestWorkerControlFaultDoesNotOverwriteOperatorSetting(t *testing.T) {
+	for _, configured := range []bool{true, false} {
+		t.Run(strconv.FormatBool(configured), func(t *testing.T) {
+			f := newCompletionFixture(t, 1)
+			require.NoError(t, f.manager.SetWorkerSubmissions(configured))
+			f.manager.BlockWorkerSubmissions()
 			require.NoError(t, f.manager.Start(f.ctx))
 			status, err := f.manager.WorkerSubmissionsStatus()
 			require.NoError(t, err)
-			require.Equal(t, true, status["configured_accepting"])
+			require.Equal(t, configured, status["configured_accepting"])
 			require.Equal(t, false, status["accepting"])
+			require.Equal(t, "worker_submission_control_unavailable", status["reason_code"])
 			require.Error(t, f.manager.SetWorkerSubmissions(true))
 			require.Zero(t, f.posts.Load())
+			f.manager.Close(f.ctx)
+
+			store, err := pipeline.NewSQLiteStore(f.database)
+			require.NoError(t, err)
+			restarted := pipeline.NewManager(f.ctx, store, nil, nil)
+			defer restarted.Close(f.ctx)
+			require.NoError(t, restarted.Start(f.ctx))
+			status, err = restarted.WorkerSubmissionsStatus()
+			require.NoError(t, err)
+			require.Equal(t, configured, status["accepting"])
+			if !configured {
+				require.Equal(t, "worker_submissions_paused", status["reason_code"])
+			}
 		})
 	}
+}
+
+// 回执登记后，任务的重试记录可能继续合并；已完成的结果仍须能被领取。
+func TestReceiptAcceptedAfterRetryHistoryIsMerged(t *testing.T) {
+	f := newCompletionFixture(t, 1)
+	retry := func(count int) map[string]any {
+		r := map[string]any{"stage_name": "subtitle_generate", "stage_index": 0, "status": "failed", "started_at": time.Now().UTC(), "error_message": "retry later after 5m0s: 转写端离线"}
+		if count > 1 {
+			r["repeat_count"] = count
+		}
+		return r
+	}
+	f.editRecord(t, func(record map[string]any) {
+		ref := record["completion_refs"].([]any)[0].(map[string]any)
+		ref["expected_task_fields"].(map[string]any)["stage_results"] = []any{retry(1), retry(1)}
+	})
+	history, err := json.Marshal([]any{retry(5)})
+	require.NoError(t, err)
+	db, err := sql.Open("sqlite", f.database)
+	require.NoError(t, err)
+	_, err = db.Exec("UPDATE pipeline_tasks SET stage_results_json=? WHERE id=?", string(history), f.task.ID)
+	require.NoError(t, err)
+	require.NoError(t, db.Close())
+	require.NoError(t, f.manager.Start(f.ctx))
+	require.Eventually(t, func() bool { return f.memberReady(t) }, 2*time.Second, 10*time.Millisecond)
+	require.Zero(t, f.posts.Load())
 }

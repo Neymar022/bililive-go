@@ -79,10 +79,11 @@ func completionTaskOwned(task *PipelineTask, ref CompletionRef) bool {
 	if expected == nil || task.ID != expected.ID || task.RecordInfo.LiveSessionID == "" || task.Status == PipelineStatusCancelled || task.Status == PipelineStatusCompleted || !task.CanRetry {
 		return false
 	}
-	if !equalJSON(task.RecordInfo, expected.RecordInfo) || !equalJSON(task.PipelineConfig, expected.PipelineConfig) || !equalJSON(task.InitialFiles, expected.InitialFiles) || !equalJSON(task.CurrentFiles, expected.CurrentFiles) || task.CurrentStage != expected.CurrentStage || len(task.StageResults) < len(expected.StageResults) {
+	if !equalJSON(task.RecordInfo, expected.RecordInfo) || !equalJSON(task.PipelineConfig, expected.PipelineConfig) || !equalJSON(task.InitialFiles, expected.InitialFiles) || !equalJSON(task.CurrentFiles, expected.CurrentFiles) || task.CurrentStage != expected.CurrentStage {
 		return false
 	}
-	if len(expected.StageResults) > 0 && !equalJSON(task.StageResults[:len(expected.StageResults)], expected.StageResults) {
+	history, known := withoutRetryResults(task.StageResults), withoutRetryResults(expected.StageResults)
+	if len(history) < len(known) || len(known) > 0 && !equalJSON(history[:len(known)], known) {
 		return false
 	}
 	if ref.State != "accepted" && task.StartedAt != nil && (expected.StartedAt == nil || !task.StartedAt.Equal(*expected.StartedAt)) {
@@ -392,24 +393,43 @@ func (m *Manager) WorkerSubmissionsStatus() (map[string]any, error) {
 	}
 	runtimeAccepting, inflight := subtitle.WorkerSubmissionsStatus()
 	status := map[string]any{"accepting": accepting && runtimeAccepting, "configured_accepting": accepting, "inflight": inflight, "remote_drained": false, "completion_v1_supported": subtitle.WorkerCompletionSupported()}
-	if controlInvalid {
+	switch {
+	case controlInvalid:
 		status["reason_code"] = "worker_submission_control_invalid"
+	case m.workerControlUnavailable.Load():
+		status["reason_code"] = "worker_submission_control_unavailable"
+	case !accepting:
+		status["reason_code"] = "worker_submissions_paused"
+	}
+	if status["accepting"] == false {
+		pending, err := s.listTaskCheckpoints(m.ctx, PipelineStatusPending)
+		if err != nil {
+			return nil, err
+		}
+		waiting := 0
+		for _, task := range pending {
+			if task.awaitsSubtitleStage() {
+				waiting++
+			}
+		}
+		status["waiting_tasks"] = waiting
 	}
 	return status, nil
 }
 
-// BlockWorkerSubmissions 在控制通道失效时锁定当前进程，持久化失败也不能在启动时重新放行。
-func (m *Manager) BlockWorkerSubmissions() error {
+// BlockWorkerSubmissions 是故障阻断：控制通道失效时拒绝本次运行的新增提交。
+// 它不写入停提设置，否则一次故障会在重启后变成看似由操作者做出的永久停提。
+func (m *Manager) BlockWorkerSubmissions() {
 	m.gateMu.Lock()
 	defer m.gateMu.Unlock()
-	m.workerControlUnavailable = true
-	return m.setWorkerSubmissionsLocked(false)
+	m.workerControlUnavailable.Store(true)
+	subtitle.ConfigureWorkerSubmissions(false)
 }
 
 func (m *Manager) SetWorkerSubmissions(accepting bool) error {
 	m.gateMu.Lock()
 	defer m.gateMu.Unlock()
-	if accepting && m.workerControlUnavailable {
+	if accepting && m.workerControlUnavailable.Load() {
 		return errors.New("worker_submission_control_unavailable")
 	}
 	return m.setWorkerSubmissionsLocked(accepting)
@@ -444,6 +464,9 @@ func (m *Manager) setWorkerSubmissionsLocked(accepting bool) error {
 		return err
 	}
 	subtitle.ConfigureWorkerSubmissions(accepting)
+	if accepting {
+		m.wakeScheduler()
+	}
 	return nil
 }
 func (m *Manager) restoreWorkerSubmissions() error {
@@ -454,7 +477,7 @@ func (m *Manager) restoreWorkerSubmissions() error {
 		subtitle.ConfigureWorkerSubmissions(false)
 		return err
 	}
-	subtitle.ConfigureWorkerSubmissions(!m.workerControlUnavailable && status["configured_accepting"].(bool))
+	subtitle.ConfigureWorkerSubmissions(!m.workerControlUnavailable.Load() && status["configured_accepting"].(bool))
 	return nil
 }
 
@@ -550,6 +573,17 @@ func (m *Manager) ReconcileSavedCompletions() error {
 		}
 		// 先作纯DB/阶段资格检查，再分配最多八项文件观察名额。
 		// 不修改不可观察项的journal；running今后离开运行态仍能重新入选。
+		// 先只查状态，避免每轮为已结束的任务读取完整历史。
+		status, err := s.taskStatus(m.ctx, r.TaskID)
+		if errors.Is(err, sql.ErrNoRows) {
+			continue
+		}
+		if err != nil {
+			return fmt.Errorf("completion task lookup: %w", err)
+		}
+		if status == PipelineStatusRunning || status == PipelineStatusCancelled || status == PipelineStatusCompleted {
+			continue
+		}
 		task, err := m.store.GetTask(m.ctx, r.TaskID)
 		if errors.Is(err, sql.ErrNoRows) {
 			continue

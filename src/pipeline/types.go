@@ -242,6 +242,10 @@ type StageResult struct {
 	Commands     []string    `json:"commands,omitempty"` // 执行的命令
 	Logs         string      `json:"logs,omitempty"`     // 执行日志
 	ErrorMessage string      `json:"error_message,omitempty"`
+
+	// 连续相同的“稍后重试”合并为一条：StartedAt 与 CompletedAt 为最近一次，下列字段记录次数和首次时间。
+	RepeatCount    int        `json:"repeat_count,omitempty"`
+	FirstStartedAt *time.Time `json:"first_started_at,omitempty"`
 }
 
 // PipelineTask 管道任务（持久化到数据库）
@@ -297,6 +301,36 @@ func (pt *PipelineTask) UpdateProgress() {
 		return
 	}
 	pt.Progress = (pt.CurrentStage * 100) / pt.TotalStages
+}
+
+// awaitsSubtitleStage 判断当前检查点是否包含字幕阶段（含并行组）。执行器的阶段序号不计已禁用的阶段。
+func (pt *PipelineTask) awaitsSubtitleStage() bool {
+	if pt.PipelineConfig == nil {
+		return false
+	}
+	index := 0
+	for _, stage := range pt.PipelineConfig.Stages {
+		if !stage.IsEnabled() {
+			continue
+		}
+		if index == pt.CurrentStage {
+			return stage.runsSubtitle()
+		}
+		index++
+	}
+	return false
+}
+
+func (sc *StageConfig) runsSubtitle() bool {
+	if sc.Name == StageNameSubtitleGenerate {
+		return true
+	}
+	for i := range sc.Parallel {
+		if sc.Parallel[i].IsEnabled() && sc.Parallel[i].runsSubtitle() {
+			return true
+		}
+	}
+	return false
 }
 
 // MarkStarted 标记任务开始

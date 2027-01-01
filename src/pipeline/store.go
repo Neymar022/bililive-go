@@ -76,6 +76,10 @@ func NewSQLiteStore(dbPath string) (*SQLiteStore, error) {
 		db.Close()
 		return nil, fmt.Errorf("failed to init schema: %w", err)
 	}
+	// 合并只影响体积。空间不足等失败不阻止录制服务启动，下次启动再试。
+	if err := store.compactRetryHistory(dbPath); err != nil {
+		logrus.WithError(err).Warn("未能合并旧的重试记录，保留原数据")
+	}
 
 	return store, nil
 }
@@ -227,6 +231,14 @@ func (s *SQLiteStore) GetTask(ctx context.Context, id int64) (*PipelineTask, err
 	`, id)
 
 	return scanTask(row)
+}
+
+func (s *SQLiteStore) taskStatus(ctx context.Context, id int64) (PipelineStatus, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	var status PipelineStatus
+	err := s.db.QueryRowContext(ctx, `SELECT status FROM pipeline_tasks WHERE id=?`, id).Scan(&status)
+	return status, err
 }
 
 // UpdateTask 更新任务
@@ -386,17 +398,46 @@ func (s *SQLiteStore) ListTasks(ctx context.Context, filter TaskFilter) ([]*Pipe
 	return tasks, rows.Err()
 }
 
-// GetPendingTasks 获取待执行的任务
+// taskCheckpointColumns 与完整任务列一致，但不读取 stage_results_json。
+// 历史日志可达数百 MB，带着它排序会让 SQLite 反复溢写临时文件。
+const taskCheckpointColumns = `id, status, record_info_json, pipeline_config_json,
+			initial_files_json, current_files_json,
+			current_stage, total_stages, '' AS stage_results_json,
+			progress, created_at, started_at, completed_at, not_before,
+			error_message, can_retry`
+
+// listTaskCheckpoints 供调度器判断任务状态，返回值不含 StageResults，不得直接用于 UpdateTask。
+func (s *SQLiteStore) listTaskCheckpoints(ctx context.Context, status PipelineStatus) ([]*PipelineTask, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	query, args := `SELECT `+taskCheckpointColumns+` FROM pipeline_tasks`, []any{}
+	if status != "" {
+		query, args = query+` WHERE status = ?`, append(args, status)
+	}
+	rows, err := s.db.QueryContext(ctx, query+` ORDER BY created_at DESC`, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var tasks []*PipelineTask
+	for rows.Next() {
+		task, err := scanTaskFromRows(rows)
+		if err != nil {
+			logrus.WithError(err).Warn("failed to scan pipeline task")
+			continue
+		}
+		tasks = append(tasks, task)
+	}
+	return tasks, rows.Err()
+}
+
+// GetPendingTasks 获取待执行的任务，不含 StageResults；ClaimTask 领取时再读取。
 func (s *SQLiteStore) GetPendingTasks(ctx context.Context, limit int) ([]*PipelineTask, error) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 
 	rows, err := s.db.QueryContext(ctx, `
-		SELECT id, status, record_info_json, pipeline_config_json,
-			initial_files_json, current_files_json,
-			current_stage, total_stages, stage_results_json,
-			progress, created_at, started_at, completed_at, not_before,
-			error_message, can_retry
+		SELECT `+taskCheckpointColumns+`
 		FROM pipeline_tasks
 		WHERE status = ?
 		AND NOT EXISTS (

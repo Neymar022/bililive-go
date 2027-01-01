@@ -7,6 +7,7 @@ import (
 	"os"
 	"sort"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/bililive-go/bililive-go/src/configs"
@@ -15,6 +16,7 @@ import (
 	"github.com/bililive-go/bililive-go/src/pkg/events"
 	"github.com/bililive-go/bililive-go/src/pkg/livelogger"
 	bilisentry "github.com/bililive-go/bililive-go/src/pkg/sentry"
+	"github.com/bililive-go/bililive-go/src/subtitle"
 	"github.com/sirupsen/logrus"
 )
 
@@ -36,7 +38,8 @@ type Manager struct {
 	initializedRecordingRuns map[string]bool
 	taskLocks                sync.Map
 	gateMu                   sync.Mutex
-	workerControlUnavailable bool // 由 gateMu 保护，仅本次运行生效
+	submissionWaits          map[int64]submissionWait // 等待提交的任务，由 mu 保护
+	workerControlUnavailable atomic.Bool              // 故障阻断，仅本次运行生效，不改写停提设置
 	scheduleMu               sync.Mutex
 	indexObserver            LibraryIndexObserver
 	libraryIndexCursor       string
@@ -81,6 +84,7 @@ func NewManager(ctx context.Context, store Store, config *ManagerConfig, dispatc
 		eventDispatch:     dispatcher,
 		wake:              make(chan struct{}, 1),
 		recordingSessions: make(map[string]string),
+		submissionWaits:   make(map[int64]submissionWait),
 	}
 
 	if path := os.Getenv("BILILIVE_LIBRARY_INDEX_SNAPSHOT"); path != "" {
@@ -193,11 +197,53 @@ func (m *Manager) scheduleNextTasks() {
 		if full {
 			break
 		}
-		if !m.libraryTaskCanStart(task) {
+		if m.waitsForSubmissions(task) || !m.libraryTaskCanStart(task) {
 			continue
 		}
 		m.startTask(task)
 	}
+}
+
+// listTaskCheckpoints 列出任务检查点；SQLite 存储不读取历史日志。status 为空时列出全部。
+func (m *Manager) listTaskCheckpoints(ctx context.Context, status PipelineStatus) ([]*PipelineTask, error) {
+	if store, ok := m.store.(*SQLiteStore); ok {
+		return store.listTaskCheckpoints(ctx, status)
+	}
+	filter := TaskFilter{}
+	if status != "" {
+		filter.Status = &status
+	}
+	return m.store.ListTasks(ctx, filter)
+}
+
+// submissionWait 记录任务在哪个阶段等待提交，以及下次检查已有结果的时间。
+type submissionWait struct {
+	stage     int
+	nextCheck time.Time
+}
+
+// waitsForSubmissions 让任务在停提或故障阻断期间原地等待提交。
+// 任务首次到达字幕阶段时仍会执行一次，以便领取已有结果；此后仅定期检查是否出现可领取的结果。
+func (m *Manager) waitsForSubmissions(task *PipelineTask) bool {
+	accepting := subtitle.CheckWorkerSubmissions() == nil
+	m.mu.Lock()
+	wait, waiting := m.submissionWaits[task.ID]
+	if !waiting || accepting || task.CurrentStage != wait.stage {
+		delete(m.submissionWaits, task.ID)
+		m.mu.Unlock()
+		return false
+	}
+	now := time.Now()
+	if now.Before(wait.nextCheck) {
+		m.mu.Unlock()
+		return true
+	}
+	wait.nextCheck = now.Add(DefaultRetryLaterDelay)
+	m.submissionWaits[task.ID] = wait
+	m.mu.Unlock()
+	// 调度查询不含历史，结果归属需用完整任务判断。
+	full, err := m.store.GetTask(m.ctx, task.ID)
+	return err != nil || !m.completionResultOnly(full)
 }
 
 // startTask 启动任务执行
@@ -340,11 +386,25 @@ func (m *Manager) executeTask(ctx context.Context, task *PipelineTask) {
 	)
 
 	// 保存阶段结果
-	task.StageResults = append(previousResults, results...)
+	task.StageResults = mergeRetryResults(append(previousResults, results...))
 
 	if err != nil {
 		var deferred *DeferredExecution
-		if errors.As(err, &deferred) {
+		if errors.As(err, &deferred) && errors.Is(deferred.Err, subtitle.ErrWorkerSubmissionsClosed) {
+			// 等待提交不是失败：不写历史，提交恢复后由调度器继续。
+			task.StageResults = append(previousResults, results[:len(results)-1]...)
+			deferReason = deferred.Reason
+			deferDue = time.Now().UTC()
+			task.MarkDeferred(deferDue, deferred.StageIndex, deferred.CurrentFiles)
+			task.ErrorMessage = subtitle.ErrWorkerSubmissionsClosed.Error()
+			m.mu.Lock()
+			m.submissionWaits[task.ID] = submissionWait{stage: task.CurrentStage, nextCheck: time.Now().Add(DefaultRetryLaterDelay)}
+			m.mu.Unlock()
+			logrus.WithFields(logrus.Fields{
+				"task_id": task.ID,
+				"stage":   deferred.StageName,
+			}).Info("当前不接受字幕提交，任务等待提交")
+		} else if errors.As(err, &deferred) {
 			deferReason = deferred.Reason
 			deferDue = deferred.NotBefore
 			task.MarkDeferred(deferred.NotBefore, deferred.StageIndex, deferred.CurrentFiles)
@@ -355,7 +415,8 @@ func (m *Manager) executeTask(ctx context.Context, task *PipelineTask) {
 				"task_id":    task.ID,
 				"stage":      deferred.StageName,
 				"not_before": deferred.NotBefore,
-			}).Info("pipeline task deferred until scheduled subtitle window")
+				"reason":     deferred.Reason,
+			}).Info("pipeline task deferred")
 		} else if ctx.Err() == context.Canceled {
 			task.MarkCancelled()
 			logrus.WithField("task_id", task.ID).Info("pipeline task cancelled")

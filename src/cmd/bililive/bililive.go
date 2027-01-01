@@ -396,9 +396,7 @@ func main() {
 			logger.Info("本平台不启用 Unix worker 控制，保留旧请求路径")
 		} else {
 			logger.WithError(controlErr).Error("本机 worker 提交控制不可用")
-			if closeErr := pipelineManager.BlockWorkerSubmissions(); closeErr != nil {
-				logger.WithError(closeErr).Error("无法持久关闭新增 worker 提交")
-			}
+			pipelineManager.BlockWorkerSubmissions()
 		}
 	}
 	subtitleModule := subtitle.NewModule()
