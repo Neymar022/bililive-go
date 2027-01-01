@@ -2,12 +2,14 @@ package pipeline
 
 import (
 	"context"
+	"crypto/sha256"
 	"database/sql"
 	"encoding/json"
 	"fmt"
 	"net/url"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"time"
 
@@ -150,9 +152,24 @@ func (s *SQLiteStore) compactRetryHistory(dbPath string) error {
 		return err
 	}
 	defer tx.Rollback()
-	for id, history := range compacted {
-		// 备份期间可能已有其他写入。任何一条前像失效都必须连同版本号一起回滚。
-		result, err := tx.Exec(`UPDATE pipeline_tasks SET stage_results_json=? WHERE id=? AND stage_results_json=? AND `+retryHistoryWritable, history.merged, id, history.original, 0, 0)
+	for _, change := range compacted {
+		// 备份期间可能已有其他写入。在同一事务内逐条核对前像、合并并更新。
+		var raw []byte
+		if err := tx.QueryRow(`SELECT stage_results_json FROM pipeline_tasks WHERE id=?`, change.id).Scan(&raw); err != nil {
+			return err
+		}
+		if sha256.Sum256(raw) != change.digest {
+			return fmt.Errorf("任务 %d 的历史已变化，取消本次合并", change.id)
+		}
+		var results []StageResult
+		if err := json.Unmarshal(raw, &results); err != nil {
+			return err
+		}
+		data, err := json.Marshal(mergeRetryResults(results))
+		if err != nil {
+			return err
+		}
+		result, err := tx.Exec(`UPDATE pipeline_tasks SET stage_results_json=? WHERE id=? AND `+retryHistoryWritable, string(data), change.id, 0, 0)
 		if err != nil {
 			return err
 		}
@@ -161,7 +178,7 @@ func (s *SQLiteStore) compactRetryHistory(dbPath string) error {
 			return err
 		}
 		if n != 1 {
-			return fmt.Errorf("任务 %d 的历史已变化，取消本次合并", id)
+			return fmt.Errorf("任务 %d 未能更新，取消本次合并", change.id)
 		}
 	}
 	if _, err = tx.Exec(fmt.Sprintf(`PRAGMA user_version=%d`, retryHistoryVersion)); err != nil {
@@ -203,7 +220,7 @@ func (s *SQLiteStore) backupBeforeCompaction(dbPath string) error {
 	return os.Rename(partial, fmt.Sprintf("%s.before-retry-compaction.%d.sqlite", dbPath, time.Now().UnixNano()))
 }
 
-// VACUUM 会重新排列页面。只读比较完整性、版本、表结构及各表双向差集，不能只核对待合并的行。
+// 在开始写事务前完成只读比对并释放游标。VACUUM 会重新排列页面和 sqlite_schema 中的对象。
 func matchingRetryBackup(dbPath, backupPath string) bool {
 	// 只认独立、完整的备份。只读模式不能忽略用户后续写入的日志。
 	for _, suffix := range []string{"-wal", "-journal"} {
@@ -238,42 +255,76 @@ func matchingRetryBackup(dbPath, backupPath string) bool {
 	if tx.QueryRow("PRAGMA user_version").Scan(&version) != nil || tx.QueryRow("PRAGMA live.user_version").Scan(&current) != nil || version != current {
 		return false
 	}
-	sameRows := func(columns, table string) bool {
-		a, b := "SELECT "+columns+" FROM main."+table, "SELECT "+columns+" FROM live."+table
-		var changed bool
-		return tx.QueryRow("SELECT EXISTS("+a+" EXCEPT "+b+") OR EXISTS("+b+" EXCEPT "+a+")").Scan(&changed) == nil && !changed
-	}
-	if !sameRows("type, name, tbl_name, sql", "sqlite_schema") {
+	if !sameRetryBackupRows(tx, "type, name, tbl_name, sql", "sqlite_schema", "type, name, tbl_name, sql") {
 		return false
 	}
-	// 表名来自当前库，包括 SQLite 统计表，作为标识符使用前由 SQLite 转义。
-	rows, err := tx.Query(`SELECT printf('"%w"', name) FROM live.sqlite_schema WHERE type='table'`)
+	// 普通表按未被同名列遮蔽的行号排序。WITHOUT ROWID 表按主键的实际索引顺序扫描。
+	// 一元 + 保留 SQLite 原值，避免驱动把不同的 TIMESTAMP 文本解析成同一时间。
+	rows, err := tx.Query(`
+		SELECT printf('"%w"', t.name),
+			(SELECT group_concat(printf('+"%w"', name), ',') FROM pragma_table_xinfo(t.name, 'live')),
+			coalesce(
+				(SELECT group_concat(printf('"%w" COLLATE "%w" %s', name, coll, iif("desc", 'DESC', 'ASC')), ',')
+				 FROM pragma_index_xinfo(t.name, 'live') WHERE key),
+				(SELECT alias FROM (SELECT 'rowid' AS alias UNION ALL SELECT '_rowid_' UNION ALL SELECT 'oid')
+				 WHERE alias NOT IN (SELECT lower(name) FROM pragma_table_xinfo(t.name, 'live')) LIMIT 1))
+		FROM live.sqlite_schema AS t WHERE type='table'`)
 	if err != nil {
 		return false
 	}
 	defer rows.Close()
 	for rows.Next() {
-		var table string
-		// EXCEPT 本身去重，加上行号才能发现重复行变化。扫描顺序不一致也保守地另存。
-		if rows.Scan(&table) != nil || !sameRows("row_number() OVER (), *", table) {
+		var table, columns, order string
+		if rows.Scan(&table, &columns, &order) != nil || !sameRetryBackupRows(tx, columns, table, order) {
 			return false
 		}
 	}
 	return rows.Err() == nil
 }
 
-type retryHistoryChange struct {
-	original string
-	merged   string
+// 同一只读快照内同步推进两个游标，逐行比较存储类型和值，重复行也必须一一对应。
+func sameRetryBackupRows(tx *sql.Tx, columns, table, order string) bool {
+	query := func(schema string) (*sql.Rows, error) {
+		return tx.Query("SELECT " + columns + " FROM " + schema + "." + table + " ORDER BY " + order)
+	}
+	backup, err := query("main")
+	if err != nil {
+		return false
+	}
+	defer backup.Close()
+	live, err := query("live")
+	if err != nil {
+		return false
+	}
+	defer live.Close()
+	names, err := backup.Columns()
+	if err != nil {
+		return false
+	}
+	backupRow, liveRow := make([]any, len(names)), make([]any, len(names))
+	for i := range names {
+		backupRow[i], liveRow[i] = new(any), new(any)
+	}
+	for backup.Next() {
+		if !live.Next() || backup.Scan(backupRow...) != nil || live.Scan(liveRow...) != nil || !reflect.DeepEqual(backupRow, liveRow) {
+			return false
+		}
+	}
+	return backup.Err() == nil && !live.Next() && live.Err() == nil
 }
 
-func (s *SQLiteStore) findRepeatedRetries() (map[int64]retryHistoryChange, error) {
+type retryHistoryChange struct {
+	id     int64
+	digest [sha256.Size]byte
+}
+
+func (s *SQLiteStore) findRepeatedRetries() ([]retryHistoryChange, error) {
 	rows, err := s.db.Query(`SELECT id, stage_results_json FROM pipeline_tasks WHERE stage_results_json LIKE ? AND `+retryHistoryWritable, `%"`+retryLaterPrefix+`%`, 0, 0)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
-	compacted := map[int64]retryHistoryChange{}
+	var compacted []retryHistoryChange
 	for rows.Next() {
 		var id int64
 		var raw sql.RawBytes
@@ -284,15 +335,9 @@ func (s *SQLiteStore) findRepeatedRetries() (map[int64]retryHistoryChange, error
 		if json.Unmarshal(raw, &results) != nil {
 			continue // 保留无法解析的旧数据
 		}
-		merged := mergeRetryResults(results)
-		if len(merged) == len(results) {
-			continue
+		if len(mergeRetryResults(results)) < len(results) {
+			compacted = append(compacted, retryHistoryChange{id: id, digest: sha256.Sum256(raw)})
 		}
-		data, err := json.Marshal(merged)
-		if err != nil {
-			return nil, err
-		}
-		compacted[id] = retryHistoryChange{original: string(raw), merged: string(data)}
 	}
 	return compacted, rows.Err()
 }

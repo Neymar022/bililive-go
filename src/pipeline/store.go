@@ -246,6 +246,10 @@ func (s *SQLiteStore) taskStatus(ctx context.Context, id int64) (PipelineStatus,
 
 // UpdateTask 更新任务
 func (s *SQLiteStore) UpdateTask(ctx context.Context, task *PipelineTask) error {
+	return s.updateTask(ctx, task, nil)
+}
+
+func (s *SQLiteStore) updateTask(ctx context.Context, task *PipelineTask, retry *LibraryRecoveryRecord) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
@@ -259,7 +263,7 @@ func (s *SQLiteStore) UpdateTask(ctx context.Context, task *PipelineTask) error 
 	if err != nil {
 		return err
 	}
-	_, err = tx.ExecContext(ctx, `
+	result, err := tx.ExecContext(ctx, `
 		UPDATE pipeline_tasks SET
 			status = ?,
 			current_files_json = ?,
@@ -287,6 +291,19 @@ func (s *SQLiteStore) UpdateTask(ctx context.Context, task *PipelineTask) error 
 	)
 	if err != nil {
 		return err
+	}
+	// 显式重试先校验历史并更新任务，再在同一事务内作废回执。
+	if retry != nil && len(retry.CompletionRefs) > 0 {
+		if n, err := result.RowsAffected(); err != nil || n != 1 {
+			return fmt.Errorf("任务 %d 未能更新，保留回执", task.ID)
+		}
+		for i := range retry.CompletionRefs {
+			retry.CompletionRefs[i].State = "superseded"
+		}
+		retry.ReasonCode = "explicit_retry"
+		if err := saveRecoveryTx(ctx, tx, retry); err != nil {
+			return err
+		}
 	}
 	if err = saveCompletionDeadlineTx(ctx, tx, task.ID, current.NotBefore, task.NotBefore, "", time.Time{}); err != nil {
 		return err
@@ -430,6 +447,27 @@ func (s *SQLiteStore) listTaskCheckpoints(ctx context.Context, status PipelineSt
 		tasks = append(tasks, task)
 	}
 	return tasks, rows.Err()
+}
+
+// 启动时在重置运行中任务后检查一次，避免调度轮询反复查询和告警。
+func (s *SQLiteStore) warnInvalidPendingRecordInfo(ctx context.Context) error {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT id FROM pipeline_tasks WHERE status = ? AND json_valid(record_info_json) IS NOT 1
+	`, PipelineStatusPending)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var id int64
+		if err := rows.Scan(&id); err != nil {
+			return err
+		}
+		logrus.WithField("task_id", id).Warn("待处理任务的 record_info_json 为空或无效，跳过调度")
+	}
+	return rows.Err()
 }
 
 // GetPendingTasks 获取待执行的任务，不含 StageResults；ClaimTask 领取时再读取。

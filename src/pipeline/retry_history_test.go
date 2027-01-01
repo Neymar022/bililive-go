@@ -8,6 +8,8 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
+	"strings"
 	"testing"
 	"time"
 
@@ -31,6 +33,28 @@ func legacyRetryStore(t *testing.T, count int) (*SQLiteStore, string, *PipelineT
 	_, err = store.db.Exec("PRAGMA user_version=0")
 	require.NoError(t, err)
 	return store, path, task
+}
+
+func TestRetryCompactionDoesNotRetainHistories(t *testing.T) {
+	const count = 24
+	store, _, task := legacyRetryStore(t, count)
+	// 合并后仍会保留大段日志，候选集不应持有原文或合并后的内容。
+	task.StageResults[1].Logs = strings.Repeat("x", 512<<10)
+	raw, err := json.Marshal(task.StageResults)
+	require.NoError(t, err)
+	_, err = store.db.Exec("UPDATE pipeline_tasks SET stage_results_json=?", string(raw))
+	require.NoError(t, err)
+
+	var before, after runtime.MemStats
+	runtime.GC()
+	runtime.ReadMemStats(&before)
+	changes, err := store.findRepeatedRetries()
+	require.NoError(t, err)
+	require.Len(t, changes, count)
+	runtime.GC()
+	runtime.ReadMemStats(&after)
+	runtime.KeepAlive(changes)
+	require.Less(t, after.HeapAlloc, before.HeapAlloc+4<<20, "扫描 12 MiB 历史后只应保留待合并任务的摘要")
 }
 
 func TestRetryCompactionRollsBackChangedBatch(t *testing.T) {
@@ -64,6 +88,38 @@ func saveRetryReceipt(t *testing.T, store *SQLiteStore, task *PipelineTask, stat
 		CompletionRefs: []CompletionRef{{State: state, ExpectedTaskFields: cloneCompletionTask(task), Request: subtitle.WorkerCompletionRequest{Schema: 1}}},
 	}
 	require.NoError(t, store.saveLibraryRecovery(context.Background(), record))
+}
+
+func TestExplicitRetryFailureKeepsTaskAndReceipt(t *testing.T) {
+	for name, damage := range map[string]string{
+		"历史无法解析": `UPDATE pipeline_tasks SET stage_results_json='[{"stage_index":"坏数据"}]'`,
+		"写入失败":   `CREATE TRIGGER deny_retry BEFORE UPDATE ON pipeline_tasks BEGIN SELECT RAISE(ABORT, '写入失败'); END`,
+		"未能更新":   `CREATE TRIGGER ignore_retry BEFORE UPDATE ON pipeline_tasks BEGIN SELECT RAISE(IGNORE); END`,
+		"回执写入失败": `CREATE TRIGGER deny_receipt BEFORE UPDATE ON pipeline_library_recoveries BEGIN SELECT RAISE(ABORT, '回执写入失败'); END`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			m, store := newPauseManager(t, filepath.Join(t.TempDir(), "pipeline.db"))
+			task := NewPipelineTask(RecordInfo{}, &PipelineConfig{}, nil)
+			task.Status, task.Progress = PipelineStatusFailed, 75
+			require.NoError(t, store.CreateTask(m.ctx, task))
+			saveRetryReceipt(t, store, task, "accepted")
+			_, err := store.db.Exec(damage)
+			require.NoError(t, err)
+			snapshot := func() (string, string) {
+				var state, receipt string
+				require.NoError(t, store.db.QueryRow(`
+					SELECT json_array(status, progress, stage_results_json), record_json
+					FROM pipeline_tasks JOIN pipeline_library_recoveries ON task_id=id
+					WHERE id=?`, task.ID).Scan(&state, &receipt))
+				return state, receipt
+			}
+			state, receipt := snapshot()
+			require.ErrorContains(t, m.RetryTask(task.ID), name)
+			after, ref := snapshot()
+			require.Equal(t, state, after)
+			require.Equal(t, receipt, ref)
+		})
+	}
 }
 
 func TestRetryMigrationKeepsUnfinishedReceiptHistory(t *testing.T) {
@@ -122,6 +178,40 @@ func TestRetryExecutionPreservesAcceptedReceiptPrefix(t *testing.T) {
 	require.Len(t, got.StageResults, 2)
 	require.Equal(t, got.LibraryRecovery.CompletionRefs[0].ExpectedTaskFields.StageResults, got.StageResults[:1], "旧版本要求逐条匹配历史前缀")
 	require.Equal(t, 2, got.StageResults[1].RepeatCount)
+}
+
+func TestRetryBackupComparesStoredValues(t *testing.T) {
+	store, path, _ := legacyRetryStore(t, 1)
+	// VACUUM 会调整视图在 sqlite_schema 中的位置，且可能重排隐式行号。
+	_, err := store.db.Exec(`
+		CREATE VIEW task_ids AS SELECT id FROM pipeline_tasks;
+		CREATE TABLE extra (value TEXT COLLATE NOCASE, stamp TIMESTAMP, data);
+		INSERT INTO extra(rowid, value, stamp, data) VALUES (5, 'ABC', '2026-10-01', x'');
+		CREATE TABLE keyed (a TEXT, b INTEGER, PRIMARY KEY(b DESC, a)) WITHOUT ROWID;
+		INSERT INTO keyed VALUES ('x', 1), ('y', 2);`)
+	require.NoError(t, err)
+	for _, change := range []string{
+		"UPDATE extra SET value='abc'",
+		"UPDATE extra SET stamp='2026-10-01 00:00:00'",
+		"UPDATE extra SET data=NULL",
+		"UPDATE extra SET data=''",
+		"UPDATE keyed SET a='z' WHERE b=1",
+		"PRAGMA user_version=2",
+		"DROP VIEW task_ids",
+	} {
+		t.Run(change, func(t *testing.T) {
+			backup := filepath.Join(t.TempDir(), "backup.sqlite")
+			_, err := store.db.Exec("VACUUM INTO ?", backup)
+			require.NoError(t, err)
+			require.True(t, matchingRetryBackup(path, backup))
+			db, err := sql.Open("sqlite", backup)
+			require.NoError(t, err)
+			_, err = db.Exec(change)
+			require.NoError(t, err)
+			require.NoError(t, db.Close())
+			require.False(t, matchingRetryBackup(path, backup))
+		})
+	}
 }
 
 // 模拟正式备份已写完、历史迁移尚未提交就退出，重启时不能依赖临时文件。

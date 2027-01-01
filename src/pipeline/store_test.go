@@ -132,6 +132,35 @@ func TestNullHistoryCanBeReadClaimedAndSaved(t *testing.T) {
 	require.Equal(t, PipelineStatusCompleted, got.Status)
 }
 
+func TestInvalidPendingRecordInfoWarnsOnceAtStartup(t *testing.T) {
+	m, store := newPauseManager(t, filepath.Join(t.TempDir(), "pipeline.db"))
+	_, err := store.db.Exec(`INSERT INTO pipeline_tasks (status, record_info_json) VALUES
+		('pending', 'broken'), ('pending', ''), ('pending', NULL),
+		('running', ' '), ('completed', 'broken')`)
+	require.NoError(t, err)
+	good := NewPipelineTask(RecordInfo{}, &PipelineConfig{}, nil)
+	require.NoError(t, store.CreateTask(m.ctx, good))
+	previous := logrus.StandardLogger().ReplaceHooks(make(logrus.LevelHooks))
+	defer logrus.StandardLogger().ReplaceHooks(previous)
+	hook := logtest.NewGlobal()
+	require.NoError(t, m.Start(context.Background()))
+	for i := 0; i < 3; i++ {
+		m.scheduleNextTasks()
+	}
+	require.Eventually(t, func() bool {
+		task, err := store.GetTask(m.ctx, good.ID)
+		return err == nil && task.Status == PipelineStatusCompleted
+	}, time.Second, time.Millisecond)
+
+	warnings := map[int64]int{}
+	for _, entry := range hook.AllEntries() {
+		if id, ok := entry.Data["task_id"].(int64); ok && entry.Level == logrus.WarnLevel {
+			warnings[id]++
+		}
+	}
+	require.Equal(t, map[int64]int{1: 1, 2: 1, 3: 1, 4: 1}, warnings)
+}
+
 func TestInvalidHistoryRefusesClaimOnceWithoutBlockingQueue(t *testing.T) {
 	m, store := newPauseManager(t, filepath.Join(t.TempDir(), "pipeline.db"))
 	bad := NewPipelineTask(RecordInfo{}, &PipelineConfig{}, nil)

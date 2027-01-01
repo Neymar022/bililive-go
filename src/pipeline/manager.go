@@ -38,6 +38,8 @@ type Manager struct {
 	initializedRecordingRuns map[string]bool
 	taskLocks                sync.Map
 	gateMu                   sync.Mutex
+	admissionMu              sync.Mutex // 只保护入场开关与等待停提的计数，不跨数据库操作
+	pendingStops             int
 	pauseUnsaved             bool                     // 由 gateMu 保护，停提已生效但尚未写入数据库
 	submissionWaits          map[int64]submissionWait // 等待提交的任务，由 mu 保护
 	workerControlUnavailable atomic.Bool              // 故障阻断，仅本次运行生效，不改写停提设置
@@ -112,6 +114,11 @@ func (m *Manager) Start(ctx context.Context) error {
 	// 重置所有运行中的任务（处理程序非正常退出的情况）
 	if err := m.store.ResetRunningTasks(m.ctx); err != nil {
 		logrus.WithError(err).Warn("failed to reset running pipeline tasks")
+	}
+	if store, ok := m.store.(*SQLiteStore); ok {
+		if err := store.warnInvalidPendingRecordInfo(m.ctx); err != nil {
+			logrus.WithError(err).Warn("检查待处理任务的录制信息失败")
+		}
 	}
 
 	if err := m.recoverLibraryJournals(); err != nil {
@@ -598,19 +605,6 @@ func (m *Manager) RetryTask(taskID int64) error {
 		return fmt.Errorf("only failed or cancelled tasks can be retried")
 	}
 
-	if record, e := m.completionRecord(taskID); e == nil && len(record.CompletionRefs) > 0 {
-		for i := range record.CompletionRefs {
-			record.CompletionRefs[i].State = "superseded"
-		}
-		record.ReasonCode = "explicit_retry"
-		if e = m.store.(*SQLiteStore).saveLibraryRecovery(m.ctx, record); e != nil {
-			return e
-		}
-	} else if e != nil {
-		if _, ok := m.store.(*SQLiteStore); ok {
-			return e
-		}
-	}
 	// 重置任务状态
 	task.Status = PipelineStatusPending
 	task.StartedAt = nil
@@ -619,12 +613,21 @@ func (m *Manager) RetryTask(taskID int64) error {
 	task.ErrorMessage = ""
 	task.CurrentStage = 0
 	task.CurrentFiles = task.InitialFiles
-	if store, ok := m.store.(*SQLiteStore); !ok || store.unmigratedHistory == nil {
+	store, sqlite := m.store.(*SQLiteStore)
+	if !sqlite || store.unmigratedHistory == nil {
 		task.StageResults = nil
 	}
 	task.Progress = 0
 
-	if err := m.store.UpdateTask(m.ctx, task); err != nil {
+	if sqlite {
+		record, err := m.completionRecord(taskID)
+		if err != nil {
+			return err
+		}
+		if err := store.updateTask(m.ctx, task, record); err != nil {
+			return err
+		}
+	} else if err := m.store.UpdateTask(m.ctx, task); err != nil {
 		return err
 	}
 

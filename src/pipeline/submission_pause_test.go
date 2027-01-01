@@ -15,6 +15,7 @@ import (
 
 	"github.com/bililive-go/bililive-go/src/configs"
 	"github.com/bililive-go/bililive-go/src/subtitle"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
@@ -354,7 +355,8 @@ func TestExplicitRetryKeepsUnmigratedHistory(t *testing.T) {
 	require.NoError(t, err)
 	require.NoError(t, store.Close())
 	require.NoError(t, os.MkdirAll(database+".before-retry-compaction.partial/occupied", 0755))
-	manager, _ := newPauseManager(t, database)
+	manager, reopened := newPauseManager(t, database)
+	saveRetryReceipt(t, reopened, task, "accepted")
 	manager.RegisterStage("s", func(StageConfig) (Stage, error) {
 		return funcStage{"s", func(in []FileInfo) ([]FileInfo, error) { return in, nil }}, nil
 	})
@@ -367,6 +369,7 @@ func TestExplicitRetryKeepsUnmigratedHistory(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, got.StageResults, 3)
 	require.Equal(t, task.StageResults, got.StageResults[:2])
+	require.Equal(t, "superseded", got.LibraryRecovery.CompletionRefs[0].State)
 }
 
 // 等待提交不创建截止时间，也不能把已有的时间来源改成稍后重试。
@@ -414,6 +417,91 @@ func TestSubmissionWaitLeavesDeadlineUntouched(t *testing.T) {
 			require.Equal(t, subtitle.ErrWorkerSubmissionsClosed.Error(), got.ErrorMessage)
 			require.Equal(t, before, after)
 			require.Equal(t, task.NotBefore, got.NotBefore)
+		})
+	}
+}
+
+func requestSubmissionStop(t *testing.T, m *Manager, mode string) <-chan error {
+	t.Helper()
+	done := make(chan error, 1)
+	go func() {
+		if mode == "故障阻断" {
+			m.BlockWorkerSubmissions()
+			done <- nil
+			return
+		}
+		done <- m.SetWorkerSubmissions(false)
+	}()
+	assert.Eventually(t, func() bool {
+		return errors.Is(subtitle.CheckWorkerSubmissions(), subtitle.ErrWorkerSubmissionsClosed)
+	}, time.Second, time.Millisecond, "解锁前就应拒绝新提交")
+	return done
+}
+
+func TestWorkerSubmissionsCloseWhileDatabaseBusy(t *testing.T) {
+	for _, mode := range []string{"人工停提", "故障阻断"} {
+		for _, busy := range []string{"读取状态", "开启提交"} {
+			t.Run(mode+"/"+busy, func(t *testing.T) {
+				m, store := newPauseManager(t, filepath.Join(t.TempDir(), "pipeline.db"))
+				require.NoError(t, m.SetWorkerSubmissions(true))
+				store.db.SetMaxOpenConns(1)
+				tx, err := store.db.Begin()
+				require.NoError(t, err)
+				defer tx.Rollback()
+				_, err = tx.Exec("UPDATE pipeline_library_recoveries SET revision=revision")
+				require.NoError(t, err)
+				waits := store.db.Stats().WaitCount
+				var snapshot map[string]any
+				done := make(chan error, 1)
+				go func() {
+					if busy == "开启提交" {
+						done <- m.SetWorkerSubmissions(true)
+						return
+					}
+					var err error
+					snapshot, err = m.WorkerSubmissionsStatus()
+					done <- err
+				}()
+				require.Eventually(t, func() bool {
+					return store.db.Stats().WaitCount > waits
+				}, time.Second, time.Millisecond)
+
+				closed := requestSubmissionStop(t, m, mode)
+				require.NoError(t, tx.Rollback())
+				require.NoError(t, <-done)
+				require.NoError(t, <-closed)
+				if busy == "读取状态" {
+					require.Equal(t, true, snapshot["accepting"])
+					require.NotContains(t, snapshot, "reason_code")
+				}
+				require.ErrorIs(t, subtitle.CheckWorkerSubmissions(), subtitle.ErrWorkerSubmissionsClosed)
+				status, err := m.WorkerSubmissionsStatus()
+				require.NoError(t, err)
+				require.Equal(t, false, status["accepting"])
+				require.Equal(t, mode == "故障阻断", status["configured_accepting"])
+				if mode == "故障阻断" {
+					require.Equal(t, "worker_submission_control_unavailable", status["reason_code"])
+				} else {
+					require.Equal(t, "worker_submissions_paused", status["reason_code"])
+				}
+			})
+		}
+	}
+}
+
+func TestWorkerSubmissionsStayClosedWhileEarlierOpenFinishes(t *testing.T) {
+	for _, mode := range []string{"人工停提", "故障阻断"} {
+		t.Run(mode, func(t *testing.T) {
+			m, _ := newPauseManager(t, filepath.Join(t.TempDir(), "pipeline.db"))
+			require.NoError(t, m.SetWorkerSubmissions(true))
+			// 开启请求已经通过检查并持锁，关闭请求先挡住入场，在等这把锁。
+			m.gateMu.Lock()
+			done := requestSubmissionStop(t, m, mode)
+			assert.NoError(t, m.setWorkerSubmissionsLocked(true))
+			assert.ErrorIs(t, subtitle.CheckWorkerSubmissions(), subtitle.ErrWorkerSubmissionsClosed,
+				"早先的开启写库成功后也不能短暂放行")
+			m.gateMu.Unlock()
+			require.NoError(t, <-done)
 		})
 	}
 }
