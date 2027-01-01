@@ -48,8 +48,10 @@ type TaskFilter struct {
 
 // SQLiteStore SQLite 存储实现
 type SQLiteStore struct {
-	db *sql.DB
-	mu sync.RWMutex
+	db                   *sql.DB
+	mu                   sync.RWMutex
+	invalidHistoryLogged map[int64]bool // 由 mu 保护，避免逐轮重复记录同一坏任务
+	unmigratedHistory    map[int64]int  // 仅迁移失败时启用，记录各任务首次领取前的历史长度，由 mu 保护
 }
 
 // NewSQLiteStore 创建 SQLite 存储
@@ -64,7 +66,7 @@ func NewSQLiteStore(dbPath string) (*SQLiteStore, error) {
 		return nil, fmt.Errorf("failed to open database: %w", err)
 	}
 
-	store := &SQLiteStore{db: db}
+	store := &SQLiteStore{db: db, invalidHistoryLogged: make(map[int64]bool)}
 
 	// 首次扩表前使用 SQLite 在线备份，包含已提交 WAL。
 	if err := store.initLibraryRecoverySchema(dbPath); err != nil {
@@ -78,6 +80,7 @@ func NewSQLiteStore(dbPath string) (*SQLiteStore, error) {
 	}
 	// 合并只影响体积。空间不足等失败不阻止录制服务启动，下次启动再试。
 	if err := store.compactRetryHistory(dbPath); err != nil {
+		store.unmigratedHistory = make(map[int64]int)
 		logrus.WithError(err).Warn("未能合并旧的重试记录，保留原数据")
 	}
 
@@ -247,14 +250,12 @@ func (s *SQLiteStore) UpdateTask(ctx context.Context, task *PipelineTask) error 
 	defer s.mu.Unlock()
 
 	currentFilesJSON, _ := json.Marshal(task.CurrentFiles)
-	stageResultsJSON, _ := json.Marshal(task.StageResults)
-
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
 	}
 	defer tx.Rollback()
-	current, err := scanTask(tx.QueryRowContext(ctx, taskCompletionSelect, task.ID))
+	current, stageResultsJSON, err := s.prepareTaskUpdate(ctx, tx, task)
 	if err != nil {
 		return err
 	}
@@ -304,7 +305,7 @@ func (s *SQLiteStore) DeleteTask(ctx context.Context, id int64) error {
 
 // 旧表允许空值和非数字文本。过滤会使原列表扫描失败的列，无效 JSON 仍可展示。
 var taskListRow = `record_info_json IS NOT NULL AND pipeline_config_json IS NOT NULL
-	AND initial_files_json IS NOT NULL AND current_files_json IS NOT NULL AND stage_results_json IS NOT NULL
+	AND initial_files_json IS NOT NULL AND current_files_json IS NOT NULL
 	AND typeof(current_stage) = 'integer' AND typeof(total_stages) = 'integer'
 	AND typeof(progress) = 'integer' AND typeof(can_retry) = 'integer'
 	AND created_at IS NOT NULL AND ` + taskDate("created_at") + " AND " + taskDate("started_at") +
@@ -439,7 +440,7 @@ func (s *SQLiteStore) GetPendingTasks(ctx context.Context, limit int) ([]*Pipeli
 	rows, err := s.db.QueryContext(ctx, `
 		SELECT `+taskCheckpointColumns+`
 		FROM pipeline_tasks
-		WHERE status = ?
+		WHERE status = ? AND json_valid(record_info_json)
 		AND NOT EXISTS (
 			SELECT 1 FROM pipeline_recording_sessions AS session
 			WHERE session.id = json_extract(pipeline_tasks.record_info_json, '$.live_session_id')
@@ -506,8 +507,13 @@ func (s *SQLiteStore) Close() error {
 
 // scanTask 从单行扫描任务
 func scanTask(row *sql.Row) (*PipelineTask, error) {
+	return scanTaskWithHistory(row, nil)
+}
+
+func scanTaskWithHistory(row *sql.Row, original *[]byte) (*PipelineTask, error) {
 	var task PipelineTask
-	var recordInfoJSON, pipelineConfigJSON, initialFilesJSON, currentFilesJSON, stageResultsJSON string
+	var recordInfoJSON, pipelineConfigJSON, initialFilesJSON, currentFilesJSON string
+	var stageResultsJSON []byte
 	var status string
 	var startedAt, completedAt, notBefore sql.NullTime
 	var errorMessage sql.NullString
@@ -564,8 +570,13 @@ func scanTask(row *sql.Row) (*PipelineTask, error) {
 	if currentFilesJSON != "" {
 		json.Unmarshal([]byte(currentFilesJSON), &task.CurrentFiles)
 	}
-	if stageResultsJSON != "" {
-		json.Unmarshal([]byte(stageResultsJSON), &task.StageResults)
+	if len(stageResultsJSON) > 0 {
+		if err := json.Unmarshal(stageResultsJSON, &task.StageResults); err != nil && original != nil {
+			return nil, fmt.Errorf("任务 %d 历史无法解析，拒绝覆盖: %w", task.ID, err)
+		}
+	}
+	if original != nil {
+		*original = stageResultsJSON
 	}
 
 	return &task, nil
@@ -574,7 +585,8 @@ func scanTask(row *sql.Row) (*PipelineTask, error) {
 // scanTaskFromRows 从多行结果扫描任务
 func scanTaskFromRows(rows *sql.Rows) (*PipelineTask, error) {
 	var task PipelineTask
-	var recordInfoJSON, pipelineConfigJSON, initialFilesJSON, currentFilesJSON, stageResultsJSON string
+	var recordInfoJSON, pipelineConfigJSON, initialFilesJSON, currentFilesJSON string
+	var stageResultsJSON []byte
 	var status string
 	var startedAt, completedAt, notBefore sql.NullTime
 	var errorMessage sql.NullString
@@ -631,8 +643,8 @@ func scanTaskFromRows(rows *sql.Rows) (*PipelineTask, error) {
 	if currentFilesJSON != "" {
 		json.Unmarshal([]byte(currentFilesJSON), &task.CurrentFiles)
 	}
-	if stageResultsJSON != "" {
-		json.Unmarshal([]byte(stageResultsJSON), &task.StageResults)
+	if len(stageResultsJSON) > 0 {
+		json.Unmarshal(stageResultsJSON, &task.StageResults)
 	}
 
 	return &task, nil

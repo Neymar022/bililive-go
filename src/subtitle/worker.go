@@ -116,8 +116,12 @@ func (e *WorkerRequestNotSentError) WorkerRequestNotSent(req ProcessRequest) boo
 	if err != nil || sha256.Sum256(body) != e.proof.requestSHA {
 		return false
 	}
-	for _, attempt := range e.proof.attempts {
-		if !attempt.certified(e.proof.requestSHA) {
+	return e.proof.allAttemptsUnsent()
+}
+
+func (p *workerDeliveryProof) allAttemptsUnsent() bool {
+	for _, attempt := range p.attempts {
+		if !attempt.certified(p.requestSHA) {
 			return false
 		}
 	}
@@ -233,7 +237,8 @@ func processFileAttempt(workerURL string, req ProcessRequest) (ProcessResponse, 
 	var response ProcessResponse
 	done, gateErr := enterWorkerSubmission()
 	if gateErr != nil {
-		return response, &workerDeliveryObservation{}, gateErr
+		// 仅本地入场拒绝没有传输观测，不能用后续读写的错误链证明未发送。
+		return response, nil, gateErr
 	}
 	defer done()
 	o := &workerDeliveryObservation{}
@@ -297,7 +302,7 @@ type workerOutcomeUnknownError struct{}
 func (workerOutcomeUnknownError) Error() string { return "worker request outcome unknown" }
 func withoutWorkerDeliveryProof(err error) error {
 	var proof *WorkerRequestNotSentError
-	if errors.As(err, &proof) {
+	if errors.As(err, &proof) || errors.Is(err, ErrWorkerSubmissionsClosed) {
 		return workerOutcomeUnknownError{}
 	}
 	return err
@@ -351,7 +356,7 @@ func ProcessFileWithRetry(workerURL string, req ProcessRequest, maxAttempts int)
 	}
 	body, marshalErr := workerProcessBody(req)
 	if marshalErr != nil {
-		return ProcessResponse{}, marshalErr
+		return ProcessResponse{}, withoutWorkerDeliveryProof(marshalErr)
 	}
 	proof := &workerDeliveryProof{scope: workerDeliveryScope.Add(1), requestSHA: sha256.Sum256(body)}
 	var lastErr error
@@ -361,7 +366,10 @@ func ProcessFileWithRetry(workerURL string, req ProcessRequest, maxAttempts int)
 			return resp, nil
 		}
 		if errors.Is(err, ErrWorkerSubmissionsClosed) {
-			return ProcessResponse{}, err
+			if observed == nil && proof.allAttemptsUnsent() {
+				return ProcessResponse{}, ErrWorkerSubmissionsClosed
+			}
+			return ProcessResponse{}, workerOutcomeUnknownError{}
 		}
 		lastErr = err
 		proof.attempts = append(proof.attempts, observed)
@@ -372,13 +380,7 @@ func ProcessFileWithRetry(workerURL string, req ProcessRequest, maxAttempts int)
 			time.Sleep(retryBackoff(attempt))
 		}
 	}
-	certified := true
-	for _, observed := range proof.attempts {
-		if !observed.certified(proof.requestSHA) {
-			certified = false
-		}
-	}
-	if certified && len(proof.attempts) == maxAttempts {
+	if len(proof.attempts) == maxAttempts && proof.allAttemptsUnsent() {
 		proof.reason = proof.attempts[len(proof.attempts)-1].reason
 		return ProcessResponse{}, &WorkerRequestNotSentError{proof: proof, cause: lastErr}
 	}

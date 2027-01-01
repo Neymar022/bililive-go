@@ -384,3 +384,51 @@ func TestWorkerDeliveryLateDialAndTraceCannotUpgradeEvidence(t *testing.T) {
 		}
 	})
 }
+
+// 早先的 POST 已被接收但结果不明时，后续本地停提不能把整次调用改判为未发送。
+func TestWorkerPauseAfterUncertainAttempt(t *testing.T) {
+	ConfigureWorkerSubmissions(true)
+	defer ConfigureWorkerSubmissions(true)
+	transport := deliveryTransport(t, nil, directDelivery)
+	posts := 0
+	transport.roundTripper = deliveryRoundTripper(func(r *http.Request) (*http.Response, error) {
+		posts++
+		ConfigureWorkerSubmissions(false)
+		return &http.Response{StatusCode: 500, Body: io.NopCloser(strings.NewReader("结果不明"))}, nil
+	})
+	req := deliveryRequest()
+	_, err := ProcessFileWithRetry("http://isolated.invalid", req, 2)
+	if posts != 1 || err == nil || errors.Is(err, ErrWorkerSubmissionsClosed) || IsWorkerRequestNotSent(err, req) {
+		t.Fatalf("已发出请求不能因后续停提重新排队，次数 %d，错误 %v", posts, err)
+	}
+}
+
+// 已证实直连失败的尝试没有发出请求，仍可安全等待。
+func TestWorkerPauseAfterCertifiedUnsent(t *testing.T) {
+	ConfigureWorkerSubmissions(true)
+	defer ConfigureWorkerSubmissions(true)
+	deliveryTransport(t, func(context.Context, string, string) (net.Conn, error) {
+		ConfigureWorkerSubmissions(false)
+		return nil, deliveryRefused()
+	}, directDelivery)
+	_, err := ProcessFileWithRetry("http://isolated.invalid", deliveryRequest(), 2)
+	if !errors.Is(err, ErrWorkerSubmissionsClosed) {
+		t.Fatalf("未发出请求，应等待提交，实际错误 %v", err)
+	}
+}
+
+// 读取响应体时即使得到同名错误，也不能当作本地入场拒绝。
+type closedResponse struct{}
+
+func (closedResponse) Read([]byte) (int, error) { return 0, ErrWorkerSubmissionsClosed }
+
+func TestWorkerResponseCannotProveLocalPause(t *testing.T) {
+	transport := deliveryTransport(t, nil, directDelivery)
+	transport.roundTripper = deliveryRoundTripper(func(r *http.Request) (*http.Response, error) {
+		return &http.Response{StatusCode: 200, Body: io.NopCloser(closedResponse{})}, nil
+	})
+	_, err := ProcessFileWithRetry("http://isolated.invalid", deliveryRequest(), 1)
+	if err == nil || errors.Is(err, ErrWorkerSubmissionsClosed) {
+		t.Fatalf("已收到响应，不得当作本地停提，实际错误 %v", err)
+	}
+}

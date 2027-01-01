@@ -294,7 +294,7 @@ func (m *Manager) bindCompletionContext(pc *PipelineContext, task *PipelineTask)
 		}
 		return tx.Commit()
 	}
-	pc.CompletionNotSent = func(requestID string) error {
+	pc.CompletionNotSent = func(requestID string, admissionDenied bool) error {
 		unlock := m.lockCompletionTask(task.ID)
 		defer unlock()
 		r, err := m.completionRecord(task.ID)
@@ -306,9 +306,14 @@ func (m *Manager) bindCompletionContext(pc *PipelineContext, task *PipelineTask)
 			return errors.New("completion_task_changed")
 		}
 		for i := range r.CompletionRefs {
-			if r.CompletionRefs[i].RequestID == requestID {
-				r.CompletionRefs[i].State = "queued_unsent"
-				r.CompletionRefs[i].Reason = "strict_local_not_sent"
+			ref := &r.CompletionRefs[i]
+			if ref.RequestID == requestID && ref.State == "registered" {
+				// 本地停提没有尝试传输。真实的直连失败仍消耗本次预算。
+				if admissionDenied && ref.Attempts > 0 {
+					ref.Attempts--
+				}
+				ref.State = "queued_unsent"
+				ref.Reason = "strict_local_not_sent"
 				return m.store.(*SQLiteStore).saveLibraryRecovery(m.ctx, r)
 			}
 		}
@@ -370,6 +375,31 @@ func (m *Manager) bindCompletionContext(pc *PipelineContext, task *PipelineTask)
 
 // WorkerSubmissionsStatus 不把本地计数零当远端 drain 证明。
 func (m *Manager) WorkerSubmissionsStatus() (map[string]any, error) {
+	m.gateMu.Lock()
+	defer m.gateMu.Unlock()
+	status, err := m.workerSubmissionsStatusLocked()
+	if err != nil {
+		return nil, err
+	}
+	if status["accepting"] == false {
+		// 复用调度的时间、场次过滤。持久化的等待原因在重启后首轮调度前也可用。
+		pending, err := m.store.GetPendingTasks(m.ctx, 0)
+		if err != nil {
+			return nil, err
+		}
+		reason, _, _ := strings.Cut(subtitle.ErrWorkerSubmissionsClosed.Error(), ":")
+		waiting := 0
+		for _, task := range pending {
+			if strings.HasPrefix(task.ErrorMessage, reason+":") && task.awaitsSubtitleStage() {
+				waiting++
+			}
+		}
+		status["waiting_tasks"] = waiting
+	}
+	return status, nil
+}
+
+func (m *Manager) workerSubmissionsStatusLocked() (map[string]any, error) {
 	s, ok := m.store.(*SQLiteStore)
 	if !ok {
 		return nil, errors.New("gate_requires_sqlite")
@@ -396,24 +426,14 @@ func (m *Manager) WorkerSubmissionsStatus() (map[string]any, error) {
 	switch {
 	case controlInvalid:
 		status["reason_code"] = "worker_submission_control_invalid"
+	case m.pauseUnsaved && accepting:
+		status["reason_code"] = "worker_submissions_pause_unsaved"
 	case m.workerControlUnavailable.Load():
 		status["reason_code"] = "worker_submission_control_unavailable"
 	case !accepting:
 		status["reason_code"] = "worker_submissions_paused"
 	}
-	if status["accepting"] == false {
-		pending, err := s.listTaskCheckpoints(m.ctx, PipelineStatusPending)
-		if err != nil {
-			return nil, err
-		}
-		waiting := 0
-		for _, task := range pending {
-			if task.awaitsSubtitleStage() {
-				waiting++
-			}
-		}
-		status["waiting_tasks"] = waiting
-	}
+
 	return status, nil
 }
 
@@ -438,6 +458,7 @@ func (m *Manager) SetWorkerSubmissions(accepting bool) error {
 func (m *Manager) setWorkerSubmissionsLocked(accepting bool) error {
 	if !accepting {
 		subtitle.ConfigureWorkerSubmissions(false)
+		m.pauseUnsaved = true
 	}
 	s, ok := m.store.(*SQLiteStore)
 	if !ok {
@@ -463,6 +484,7 @@ func (m *Manager) setWorkerSubmissionsLocked(accepting bool) error {
 	if err = s.saveLibraryRecovery(m.ctx, r); err != nil {
 		return err
 	}
+	m.pauseUnsaved = false
 	subtitle.ConfigureWorkerSubmissions(accepting)
 	if accepting {
 		m.wakeScheduler()
@@ -472,12 +494,12 @@ func (m *Manager) setWorkerSubmissionsLocked(accepting bool) error {
 func (m *Manager) restoreWorkerSubmissions() error {
 	m.gateMu.Lock()
 	defer m.gateMu.Unlock()
-	status, err := m.WorkerSubmissionsStatus()
+	status, err := m.workerSubmissionsStatusLocked()
 	if err != nil {
 		subtitle.ConfigureWorkerSubmissions(false)
 		return err
 	}
-	subtitle.ConfigureWorkerSubmissions(!m.workerControlUnavailable.Load() && status["configured_accepting"].(bool))
+	subtitle.ConfigureWorkerSubmissions(!m.pauseUnsaved && !m.workerControlUnavailable.Load() && status["configured_accepting"].(bool))
 	return nil
 }
 

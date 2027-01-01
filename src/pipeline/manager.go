@@ -38,6 +38,7 @@ type Manager struct {
 	initializedRecordingRuns map[string]bool
 	taskLocks                sync.Map
 	gateMu                   sync.Mutex
+	pauseUnsaved             bool                     // 由 gateMu 保护，停提已生效但尚未写入数据库
 	submissionWaits          map[int64]submissionWait // 等待提交的任务，由 mu 保护
 	workerControlUnavailable atomic.Bool              // 故障阻断，仅本次运行生效，不改写停提设置
 	scheduleMu               sync.Mutex
@@ -385,17 +386,12 @@ func (m *Manager) executeTask(ctx context.Context, task *PipelineTask) {
 		},
 	)
 
-	// 保存阶段结果
-	task.StageResults = mergeRetryResults(append(previousResults, results...))
-
 	if err != nil {
 		var deferred *DeferredExecution
 		if errors.As(err, &deferred) && errors.Is(deferred.Err, subtitle.ErrWorkerSubmissionsClosed) {
 			// 等待提交不是失败：不写历史，提交恢复后由调度器继续。
-			task.StageResults = append(previousResults, results[:len(results)-1]...)
-			deferReason = deferred.Reason
-			deferDue = time.Now().UTC()
-			task.MarkDeferred(deferDue, deferred.StageIndex, deferred.CurrentFiles)
+			results = results[:len(results)-1]
+			task.markPending(deferred.StageIndex, deferred.CurrentFiles)
 			task.ErrorMessage = subtitle.ErrWorkerSubmissionsClosed.Error()
 			m.mu.Lock()
 			m.submissionWaits[task.ID] = submissionWait{stage: task.CurrentStage, nextCheck: time.Now().Add(DefaultRetryLaterDelay)}
@@ -432,6 +428,13 @@ func (m *Manager) executeTask(ctx context.Context, task *PipelineTask) {
 			task.CurrentFiles = lastResult.OutputFiles
 		}
 		logrus.WithField("task_id", task.ID).Info("pipeline task completed successfully")
+	}
+
+	if store, ok := m.store.(*SQLiteStore); ok && len(previousResults) > 0 && len(results) > 0 &&
+		isRetryLaterResult(results[0]) && !store.canMergeLastRetry(task.ID, len(previousResults)) {
+		task.StageResults = append(previousResults, results...)
+	} else {
+		task.StageResults = appendRetryResults(previousResults, results)
 	}
 
 	// 更新任务状态
@@ -616,7 +619,9 @@ func (m *Manager) RetryTask(taskID int64) error {
 	task.ErrorMessage = ""
 	task.CurrentStage = 0
 	task.CurrentFiles = task.InitialFiles
-	task.StageResults = nil
+	if store, ok := m.store.(*SQLiteStore); !ok || store.unmigratedHistory == nil {
+		task.StageResults = nil
+	}
 	task.Progress = 0
 
 	if err := m.store.UpdateTask(m.ctx, task); err != nil {

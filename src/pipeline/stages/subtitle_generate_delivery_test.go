@@ -363,3 +363,54 @@ func TestSubtitleGenerateDeliveryRunningUnknownDoesNotPost(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, oldEntries, newEntries)
 }
+
+// 在公共串行队列内暂停一个独立请求的编码，不创建监听端口，也不向外发送请求。
+type submissionBarrier struct {
+	entered chan struct{}
+	release chan struct{}
+}
+
+func (b submissionBarrier) MarshalJSON() ([]byte, error) {
+	close(b.entered)
+	<-b.release
+	return nil, errors.New("测试占位请求结束")
+}
+
+func TestManualSubtitleWaitsWhenPausedBeforeAdmission(t *testing.T) {
+	subtitle.ConfigureWorkerSubmissions(true)
+	defer subtitle.ConfigureWorkerSubmissions(true)
+	stage, pc, input, _ := deliveryStageFixture(t, "http://isolated.invalid", context.Background())
+	pc.RecordInfo.LiveSessionID, pc.RecordInfo.RecordingProducerID = "", ""
+	cfg := configs.GetCurrentConfig()
+	cfg.FfmpegPath = fakeFFmpegForCover(t)
+	b := submissionBarrier{make(chan struct{}), make(chan struct{})}
+	var once sync.Once
+	release := func() { once.Do(func() { close(b.release) }) }
+	defer release()
+	go func() {
+		_, _ = subtitle.ProcessFileWithRetry("http://isolated.invalid", subtitle.ProcessRequest{RecordMeta: map[string]any{"barrier": b}}, 1)
+	}()
+	<-b.entered
+	done := make(chan error, 1)
+	go func() { _, err := stage.Execute(pc, input); done <- err }()
+	var metaPath string
+	require.Eventually(t, func() bool {
+		path, err := subtitle.ResolveLibraryVideoPath(input[0].Path, cfg.Subtitle.LibraryRoot)
+		if err != nil {
+			return false
+		}
+		metaPath = strings.TrimSuffix(path, ".mp4") + ".subtitle.json"
+		meta, err := subtitle.LoadMetadata(metaPath)
+		return err == nil && meta.Status == subtitle.StatusRunning
+	}, 3*time.Second, 5*time.Millisecond)
+	subtitle.ConfigureWorkerSubmissions(false)
+	release()
+	err := <-done
+	require.ErrorIs(t, err, subtitle.ErrWorkerSubmissionsClosed)
+	var later *pipeline.RetryLaterError
+	require.ErrorAs(t, err, &later)
+	meta, err := subtitle.LoadMetadata(metaPath)
+	require.NoError(t, err)
+	require.Equal(t, subtitle.StatusQueued, meta.Status)
+	require.Equal(t, subtitle.StatusQueued, meta.RendererStatus)
+}
