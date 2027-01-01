@@ -4,9 +4,7 @@ package servers
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
-	"io"
 	"net"
 	"net/http"
 	"os"
@@ -26,13 +24,6 @@ type WorkerSubmissionControl struct {
 	lock     *os.File
 	path     string
 	identity os.FileInfo
-}
-type workerControlOwner struct {
-	Schema int    `json:"schema"`
-	Kind   string `json:"kind"`
-	UID    uint32 `json:"uid"`
-	Device uint64 `json:"device"`
-	Inode  uint64 `json:"inode"`
 }
 
 func controlPrivatePath(path string, private bool) error {
@@ -64,75 +55,6 @@ func controlPrivatePath(path string, private bool) error {
 		return errors.New("worker control directory must be service-owned 0700")
 	}
 	return nil
-}
-func controlFileOwner(info os.FileInfo) workerControlOwner {
-	st := info.Sys().(*syscall.Stat_t)
-	return workerControlOwner{1, "worker_submissions", st.Uid, uint64(st.Dev), st.Ino}
-}
-func readControlOwner(path string) (workerControlOwner, error) {
-	var owner workerControlOwner
-	info, err := os.Lstat(path)
-	if err != nil {
-		return owner, err
-	}
-	st, ok := info.Sys().(*syscall.Stat_t)
-	if !ok || !info.Mode().IsRegular() || info.Mode().Perm() != 0600 || st.Uid != uint32(os.Geteuid()) {
-		return owner, errors.New("worker control marker is not private")
-	}
-	f, err := os.Open(path)
-	if err != nil {
-		return owner, err
-	}
-	defer f.Close()
-	decoder := json.NewDecoder(f)
-	decoder.DisallowUnknownFields()
-	if err = decoder.Decode(&owner); err != nil {
-		return owner, err
-	}
-	if decoder.Decode(new(any)) != io.EOF || owner.Schema != 1 || owner.Kind != "worker_submissions" || owner.UID != uint32(os.Geteuid()) {
-		return owner, errors.New("worker control marker invalid")
-	}
-	return owner, nil
-}
-func writeControlOwner(path string, owner workerControlOwner) error {
-	if _, err := os.Lstat(path); err == nil {
-		if _, err = readControlOwner(path); err != nil {
-			return err
-		}
-	} else if !os.IsNotExist(err) {
-		return err
-	}
-	data, err := json.Marshal(owner)
-	if err != nil {
-		return err
-	}
-	f, err := os.CreateTemp(filepath.Dir(path), ".control-owner-*")
-	if err != nil {
-		return err
-	}
-	defer os.Remove(f.Name())
-	if _, err = f.Write(data); err == nil {
-		err = f.Sync()
-	}
-	closeErr := f.Close()
-	if err == nil {
-		err = closeErr
-	}
-	if err != nil {
-		return err
-	}
-	if err = os.Rename(f.Name(), path); err != nil {
-		return err
-	}
-	return syncControlDirectory(filepath.Dir(path))
-}
-func syncControlDirectory(path string) error {
-	f, err := os.Open(path)
-	if err != nil {
-		return err
-	}
-	defer f.Close()
-	return f.Sync()
 }
 
 // StartConfiguredWorkerSubmissionControl 仅在主服务启动时读取可选的运行目录。
@@ -190,14 +112,12 @@ func StartWorkerSubmissionControl(appData string, manager *pipeline.Manager) (*W
 		return nil, errors.New("worker control already active")
 	}
 	path := filepath.Join(directory, "control.sock")
-	marker := filepath.Join(directory, ".socket-owner.json")
+	// 目录为服务私有且已持有独占锁，足以证明旧套接字归本服务所有。
+	// 不能再比较设备号或 inode：容器重启后设备号会变化。
 	if before, e := os.Lstat(path); e == nil {
-		if before.Mode()&os.ModeSocket == 0 || before.Mode().Perm() != 0600 {
-			return nil, errors.New("worker control path is not a socket")
-		}
-		owner, e := readControlOwner(marker)
-		if e != nil || owner != controlFileOwner(before) {
-			return nil, errors.New("worker control stale socket ownership unproven")
+		owner, ok := before.Sys().(*syscall.Stat_t)
+		if !ok || before.Mode()&os.ModeSocket == 0 || owner.Uid != uint32(os.Geteuid()) {
+			return nil, errors.New("worker control path is not an owned socket")
 		}
 		connection, dialErr := net.DialTimeout("unix", path, 250*time.Millisecond)
 		if dialErr == nil {
@@ -242,10 +162,6 @@ func StartWorkerSubmissionControl(appData string, manager *pipeline.Manager) (*W
 		cleanup()
 		return nil, err
 	}
-	if err = writeControlOwner(marker, controlFileOwner(identity)); err != nil {
-		cleanup()
-		return nil, err
-	}
 	mux := http.NewServeMux()
 	mux.HandleFunc("/api/pipeline/worker-submissions", func(w http.ResponseWriter, r *http.Request) {
 		switch r.Method {
@@ -262,11 +178,8 @@ func StartWorkerSubmissionControl(appData string, manager *pipeline.Manager) (*W
 	success = true
 	go func() {
 		if err := server.Serve(listener); err != nil && !errors.Is(err, http.ErrServerClosed) {
-			closeErr := manager.BlockWorkerSubmissions()
-			applog.GetLogger().WithError(err).Error("本机 worker 提交控制异常退出，已停止新增提交")
-			if closeErr != nil {
-				applog.GetLogger().WithError(closeErr).Error("无法持久关闭新增 worker 提交，重启前请复核提交开关")
-			}
+			manager.BlockWorkerSubmissions()
+			applog.GetLogger().WithError(err).Error("本机 worker 提交控制异常退出，本次运行停止新增提交")
 		}
 	}()
 	return control, nil
@@ -290,18 +203,7 @@ func (c *WorkerSubmissionControl) Close(ctx context.Context) error {
 	if current.Mode()&os.ModeSocket == 0 || !os.SameFile(c.identity, current) {
 		return errors.New("worker control path replaced; retained")
 	}
-	marker := filepath.Join(filepath.Dir(c.path), ".socket-owner.json")
-	owner, e := readControlOwner(marker)
-	if e != nil || owner != controlFileOwner(current) {
-		return errors.New("worker control marker changed; retained")
-	}
 	if e = os.Remove(c.path); e != nil {
-		return e
-	}
-	if e = os.Remove(marker); e != nil {
-		return e
-	}
-	if e = syncControlDirectory(filepath.Dir(c.path)); e != nil {
 		return e
 	}
 	return err

@@ -60,6 +60,8 @@ interface StageResult {
   commands?: string[];
   logs?: string;
   error_message?: string;
+  repeat_count?: number;
+  first_started_at?: string;
 }
 
 // Pipeline 任务
@@ -105,11 +107,31 @@ interface TaskPage {
   stats: PipelineStats;
 }
 
+// 字幕提交状态。停提由人工设置，故障阻断只影响本次运行。
+interface SubmissionStatus {
+  accepting: boolean;
+  reason_code?: string;
+  waiting_tasks?: number;
+}
+
+const submissionNotices: Record<string, { title: string; hint: string; type: 'warning' | 'error' }> = {
+  worker_submissions_paused: {
+    title: '字幕提交已人工暂停', hint: '恢复提交后会自动继续，无需重试。', type: 'warning',
+  },
+  worker_submission_control_unavailable: {
+    title: '字幕提交因故障中断', hint: '本机控制通道不可用，请查看服务日志，排除后重启服务。', type: 'error',
+  },
+  worker_submission_control_invalid: {
+    title: '字幕提交设置已损坏', hint: '为避免误提交已停止处理，请查看服务日志并修复设置。', type: 'error',
+  },
+};
+
 type StatusFilter = PipelineStatus | 'all';
 
 interface PipelineTaskListState {
   tasks: TaskSummary[];
   stats: PipelineStats | null;
+  submissions?: SubmissionStatus;
   loading: boolean;
   statusFilter: StatusFilter;
   // 仅记录已展开任务的详情版本，其他任务更新时无需重新下载日志。
@@ -234,6 +256,7 @@ class PipelineTaskList extends Component<object, PipelineTaskListState> {
     const { page, pageSize, statusFilter } = this.state;
     const params = new URLSearchParams({ limit: String(pageSize), offset: String((page - 1) * pageSize) });
     if (statusFilter !== 'all') params.set('status', statusFilter);
+    this.fetchSubmissions(controller.signal);
     try {
       const res = await fetch(`/api/pipeline/tasks/page?${params}`, { signal: controller.signal });
       if (!res.ok) throw new Error(String(res.status));
@@ -263,6 +286,34 @@ class PipelineTaskList extends Component<object, PipelineTaskListState> {
     } finally {
       if (this.request === controller) this.request = undefined;
     }
+  };
+
+  // 状态读取失败不影响任务列表，保留上次结果。
+  fetchSubmissions = async (signal: AbortSignal) => {
+    try {
+      const res = await fetch('/api/pipeline/worker-submissions', { signal });
+      if (!res.ok) return;
+      const submissions: SubmissionStatus = await res.json();
+      if (!signal.aborted) this.setState({ submissions });
+    } catch (error) {
+      // 下次刷新时重试
+    }
+  };
+
+  renderSubmissionNotice = () => {
+    const { submissions } = this.state;
+    if (!submissions || submissions.accepting !== false) return null;
+    const notice = submissionNotices[submissions.reason_code || ''] || submissionNotices.worker_submission_control_unavailable;
+    return (
+      <Alert
+        className="submission-alert"
+        message={notice.title}
+        description={`${submissions.waiting_tasks ?? 0} 个任务正在等待字幕处理。录制不受影响。${notice.hint}`}
+        type={notice.type}
+        showIcon
+        style={{ marginBottom: 16 }}
+      />
+    );
   };
 
   handleCancel = async (taskId: number) => {
@@ -501,6 +552,11 @@ class PipelineTaskList extends Component<object, PipelineTaskListState> {
                 <Text>{this.getStageLabel(result.stage_name)}</Text>
                 {result.status === 'failed' && (
                   <Text type="danger">失败</Text>
+                )}
+                {(result.repeat_count ?? 0) > 1 && (
+                  <Text type="secondary">
+                    共重试 {result.repeat_count} 次，{this.formatTime(result.first_started_at)} 至 {this.formatTime(result.completed_at)}
+                  </Text>
                 )}
               </Space>
             }
@@ -766,6 +822,8 @@ class PipelineTaskList extends Component<object, PipelineTaskListState> {
             </Col>
           </Row>
         )}
+
+        {this.renderSubmissionNotice()}
 
         {/* 失败任务醒目提示 */}
         {stats && stats.failed_count > 0 && (

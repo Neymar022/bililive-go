@@ -7,6 +7,9 @@ import (
 
 const DefaultRetryLaterDelay = 5 * time.Minute
 
+// retryLaterPrefix 已写入历史数据库，用于识别稍后重试记录，不能随意修改。
+const retryLaterPrefix = "retry later"
+
 type RetryLaterError struct {
 	Err   error
 	Delay time.Duration
@@ -21,9 +24,9 @@ func NewRetryLaterError(err error, delay time.Duration) *RetryLaterError {
 
 func (e *RetryLaterError) Error() string {
 	if e == nil || e.Err == nil {
-		return "retry later"
+		return retryLaterPrefix
 	}
-	return fmt.Sprintf("retry later after %s: %s", e.Delay, e.Err)
+	return fmt.Sprintf(retryLaterPrefix+" after %s: %s", e.Delay, e.Err)
 }
 
 func (e *RetryLaterError) Unwrap() error {

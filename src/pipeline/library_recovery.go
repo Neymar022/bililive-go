@@ -710,7 +710,7 @@ func (m *Manager) libraryPublicationTurn(ctx context.Context, req LibraryPublica
 		}
 		return errors.New("append_assignment_required")
 	}
-	tasks, err := m.store.ListTasks(ctx, TaskFilter{})
+	tasks, err := m.listTaskCheckpoints(ctx, "")
 	if err != nil {
 		return err
 	}
@@ -837,8 +837,7 @@ func (m *Manager) compensateLibraryFailures() {
 			byTask[r.TaskID] = r
 		}
 	}
-	status := PipelineStatusFailed
-	tasks, err := m.store.ListTasks(m.ctx, TaskFilter{Status: &status})
+	tasks, err := m.listTaskCheckpoints(m.ctx, PipelineStatusFailed)
 	if err != nil {
 		return
 	}

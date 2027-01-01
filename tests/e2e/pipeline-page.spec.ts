@@ -206,3 +206,27 @@ test('定时刷新不打断慢分页，操作按钮不会使用过期详情', as
   await expect(page.getByText('详情版本2')).toBeVisible();
   await expect(cancel).toBeHidden();
 });
+
+test('字幕提交暂停时说明原因和等待任务数，恢复后横幅消失', async ({ page }) => {
+  let status: Record<string, unknown> = { accepting: false, configured_accepting: false, reason_code: 'worker_submissions_paused', waiting_tasks: 56 };
+  await page.route('**/api/pipeline/worker-submissions', route => route.fulfill({ json: status }));
+  await page.route('**/api/pipeline/tasks/page?*', route => route.fulfill({ json: {
+    tasks: [], total: 0,
+    stats: { max_concurrent: 3, running_count: 0, pending_count: 56, failed_count: 0, cancelled_count: 0, completed_count: 0 },
+  } }));
+  const refresh = () => page.locator('.task-list-container button').filter({ hasText: /刷\s*新/ }).click();
+  await page.goto('/#/tasks');
+  const banner = page.locator('.task-list-container .submission-alert');
+  await expect(banner).toContainText('字幕提交已人工暂停');
+  await expect(banner).toContainText('56 个任务正在等待');
+  await expect(banner.getByRole('button')).toHaveCount(0);
+
+  status = { accepting: false, configured_accepting: true, reason_code: 'worker_submission_control_unavailable', waiting_tasks: 2 };
+  await refresh();
+  await expect(banner).toContainText('字幕提交因故障中断');
+  await expect(banner).toContainText('2 个任务正在等待');
+
+  status = { accepting: true, configured_accepting: true };
+  await refresh();
+  await expect(banner).toHaveCount(0);
+});
