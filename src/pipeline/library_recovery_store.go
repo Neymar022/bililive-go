@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/bililive-go/bililive-go/src/subtitle"
+	"github.com/sirupsen/logrus"
 )
 
 // LibraryRecoveryRecord 专用恢复记录。Plan 一经插入不可修改；状态不是文件真相。
@@ -163,8 +164,15 @@ func (s *SQLiteStore) ClaimTask(ctx context.Context, task *PipelineTask, now tim
 	// 调度查询不带历史；领取时补齐，避免后续保存覆盖已有记录。
 	var results []StageResult
 	if history.String != "" {
-		_ = json.Unmarshal([]byte(history.String), &results)
+		if err := json.Unmarshal([]byte(history.String), &results); err != nil {
+			if !s.invalidHistoryLogged[task.ID] {
+				logrus.WithField("task_id", task.ID).Warn("任务历史无法解析，跳过领取")
+				s.invalidHistoryLogged[task.ID] = true
+			}
+			return fmt.Errorf("任务 %d 历史无法解析: %w", task.ID, err)
+		}
 	}
+	delete(s.invalidHistoryLogged, task.ID)
 	deadline, err := claimDeadline(rawDeadline)
 	if err != nil {
 		return err
@@ -186,7 +194,11 @@ func (s *SQLiteStore) ClaimTask(ctx context.Context, task *PipelineTask, now tim
 	}
 	task.Status = PipelineStatusRunning
 	task.StartedAt = &now
+	task.ErrorMessage = ""
 	task.StageResults = results
+	if _, known := s.unmigratedHistory[task.ID]; s.unmigratedHistory != nil && !known {
+		s.unmigratedHistory[task.ID] = len(results)
+	}
 	return nil
 }
 
@@ -198,13 +210,12 @@ func (s *SQLiteStore) saveClaimedTaskDeadline(ctx context.Context, task *Pipelin
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	files, _ := json.Marshal(task.CurrentFiles)
-	results, _ := json.Marshal(task.StageResults)
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
 	}
 	defer tx.Rollback()
-	current, err := scanTask(tx.QueryRowContext(ctx, taskCompletionSelect, task.ID))
+	current, results, err := s.prepareTaskUpdate(ctx, tx, task)
 	if err != nil {
 		return err
 	}

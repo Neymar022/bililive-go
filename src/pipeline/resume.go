@@ -157,7 +157,7 @@ func (s *SQLiteStore) resumeTask(ctx context.Context, expected *PipelineTask, au
 	var retry bool
 	var recordInfo, config string
 	var currentNotBefore, currentStartedAt sql.NullTime
-	err = tx.QueryRowContext(ctx, `SELECT status, current_stage, current_files_json, stage_results_json, can_retry, record_info_json, pipeline_config_json, not_before,started_at,initial_files_json FROM pipeline_tasks WHERE id = ?`, expected.ID).Scan(&status, &stage, &currentFiles, &stageResults, &retry, &recordInfo, &config, &currentNotBefore, &currentStartedAt, &initialFiles)
+	err = tx.QueryRowContext(ctx, `SELECT status, current_stage, current_files_json, COALESCE(stage_results_json, 'null'), can_retry, record_info_json, pipeline_config_json, not_before,started_at,initial_files_json FROM pipeline_tasks WHERE id = ?`, expected.ID).Scan(&status, &stage, &currentFiles, &stageResults, &retry, &recordInfo, &config, &currentNotBefore, &currentStartedAt, &initialFiles)
 	if err != nil {
 		return err
 	}

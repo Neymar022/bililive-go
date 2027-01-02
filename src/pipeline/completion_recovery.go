@@ -294,7 +294,7 @@ func (m *Manager) bindCompletionContext(pc *PipelineContext, task *PipelineTask)
 		}
 		return tx.Commit()
 	}
-	pc.CompletionNotSent = func(requestID string) error {
+	pc.CompletionNotSent = func(requestID string, admissionDenied bool) error {
 		unlock := m.lockCompletionTask(task.ID)
 		defer unlock()
 		r, err := m.completionRecord(task.ID)
@@ -306,9 +306,14 @@ func (m *Manager) bindCompletionContext(pc *PipelineContext, task *PipelineTask)
 			return errors.New("completion_task_changed")
 		}
 		for i := range r.CompletionRefs {
-			if r.CompletionRefs[i].RequestID == requestID {
-				r.CompletionRefs[i].State = "queued_unsent"
-				r.CompletionRefs[i].Reason = "strict_local_not_sent"
+			ref := &r.CompletionRefs[i]
+			if ref.RequestID == requestID && ref.State == "registered" {
+				// 本地停提没有尝试传输。真实的直连失败仍消耗本次预算。
+				if admissionDenied && ref.Attempts > 0 {
+					ref.Attempts--
+				}
+				ref.State = "queued_unsent"
+				ref.Reason = "strict_local_not_sent"
 				return m.store.(*SQLiteStore).saveLibraryRecovery(m.ctx, r)
 			}
 		}
@@ -370,10 +375,38 @@ func (m *Manager) bindCompletionContext(pc *PipelineContext, task *PipelineTask)
 
 // WorkerSubmissionsStatus 不把本地计数零当远端 drain 证明。
 func (m *Manager) WorkerSubmissionsStatus() (map[string]any, error) {
+	m.gateMu.Lock()
+	status, err := m.workerSubmissionsStatusLocked()
+	m.gateMu.Unlock()
+	if err != nil {
+		return nil, err
+	}
+	if status["accepting"] == false {
+		// 复用调度的时间、场次过滤。持久化的等待原因在重启后首轮调度前也可用。
+		pending, err := m.store.GetPendingTasks(m.ctx, 0)
+		if err != nil {
+			return nil, err
+		}
+		reason, _, _ := strings.Cut(subtitle.ErrWorkerSubmissionsClosed.Error(), ":")
+		waiting := 0
+		for _, task := range pending {
+			if strings.HasPrefix(task.ErrorMessage, reason+":") && task.awaitsSubtitleStage() {
+				waiting++
+			}
+		}
+		status["waiting_tasks"] = waiting
+	}
+	return status, nil
+}
+
+func (m *Manager) workerSubmissionsStatusLocked() (map[string]any, error) {
 	s, ok := m.store.(*SQLiteStore)
 	if !ok {
 		return nil, errors.New("gate_requires_sqlite")
 	}
+	// 在可能阻塞的读库之前取运行状态，避免混入随后发起的停提。
+	runtimeAccepting, inflight := subtitle.WorkerSubmissionsStatus()
+	unavailable := m.workerControlUnavailable.Load()
 	records, err := s.libraryRecoveries(m.ctx)
 	if err != nil {
 		return nil, err
@@ -391,43 +424,60 @@ func (m *Manager) WorkerSubmissionsStatus() (map[string]any, error) {
 			accepting = *r.WorkerSubmissionsAccepting
 		}
 	}
-	runtimeAccepting, inflight := subtitle.WorkerSubmissionsStatus()
-	status := map[string]any{"accepting": accepting && runtimeAccepting, "configured_accepting": accepting, "inflight": inflight, "remote_drained": false, "completion_v1_supported": subtitle.WorkerCompletionSupported()}
+	status := map[string]any{"accepting": accepting && runtimeAccepting && !unavailable, "configured_accepting": accepting, "inflight": inflight, "remote_drained": false, "completion_v1_supported": subtitle.WorkerCompletionSupported()}
 	switch {
 	case controlInvalid:
 		status["reason_code"] = "worker_submission_control_invalid"
-	case m.workerControlUnavailable.Load():
+	case m.pauseUnsaved && accepting:
+		status["reason_code"] = "worker_submissions_pause_unsaved"
+	case unavailable:
 		status["reason_code"] = "worker_submission_control_unavailable"
 	case !accepting:
 		status["reason_code"] = "worker_submissions_paused"
+	case !runtimeAccepting:
+		// 入场已关闭，人工停提还在等 gateMu，尚未持久化。
+		status["reason_code"] = "worker_submissions_pause_unsaved"
 	}
-	if status["accepting"] == false {
-		pending, err := s.listTaskCheckpoints(m.ctx, PipelineStatusPending)
-		if err != nil {
-			return nil, err
-		}
-		waiting := 0
-		for _, task := range pending {
-			if task.awaitsSubtitleStage() {
-				waiting++
-			}
-		}
-		status["waiting_tasks"] = waiting
-	}
+
 	return status, nil
+}
+
+// 先关闭入场，再等 gateMu。等待期间即使有更早的开启操作写库成功，也不能短暂放行。
+func (m *Manager) lockForSubmissionStop() {
+	m.admissionMu.Lock()
+	m.pendingStops++
+	subtitle.ConfigureWorkerSubmissions(false)
+	m.admissionMu.Unlock()
+
+	m.gateMu.Lock()
+	m.admissionMu.Lock()
+	m.pendingStops--
+	subtitle.ConfigureWorkerSubmissions(false)
+	m.admissionMu.Unlock()
+}
+
+func (m *Manager) applyWorkerSubmissionsLocked(accepting bool) bool {
+	m.admissionMu.Lock()
+	defer m.admissionMu.Unlock()
+	accepting = accepting && m.pendingStops == 0 && !m.workerControlUnavailable.Load()
+	subtitle.ConfigureWorkerSubmissions(accepting)
+	return accepting
 }
 
 // BlockWorkerSubmissions 是故障阻断：控制通道失效时拒绝本次运行的新增提交。
 // 它不写入停提设置，否则一次故障会在重启后变成看似由操作者做出的永久停提。
 func (m *Manager) BlockWorkerSubmissions() {
-	m.gateMu.Lock()
-	defer m.gateMu.Unlock()
 	m.workerControlUnavailable.Store(true)
-	subtitle.ConfigureWorkerSubmissions(false)
+	m.lockForSubmissionStop()
+	m.gateMu.Unlock()
 }
 
 func (m *Manager) SetWorkerSubmissions(accepting bool) error {
-	m.gateMu.Lock()
+	if accepting {
+		m.gateMu.Lock()
+	} else {
+		m.lockForSubmissionStop()
+	}
 	defer m.gateMu.Unlock()
 	if accepting && m.workerControlUnavailable.Load() {
 		return errors.New("worker_submission_control_unavailable")
@@ -437,7 +487,7 @@ func (m *Manager) SetWorkerSubmissions(accepting bool) error {
 
 func (m *Manager) setWorkerSubmissionsLocked(accepting bool) error {
 	if !accepting {
-		subtitle.ConfigureWorkerSubmissions(false)
+		m.pauseUnsaved = true
 	}
 	s, ok := m.store.(*SQLiteStore)
 	if !ok {
@@ -463,8 +513,8 @@ func (m *Manager) setWorkerSubmissionsLocked(accepting bool) error {
 	if err = s.saveLibraryRecovery(m.ctx, r); err != nil {
 		return err
 	}
-	subtitle.ConfigureWorkerSubmissions(accepting)
-	if accepting {
+	m.pauseUnsaved = false
+	if m.applyWorkerSubmissionsLocked(accepting) {
 		m.wakeScheduler()
 	}
 	return nil
@@ -472,12 +522,12 @@ func (m *Manager) setWorkerSubmissionsLocked(accepting bool) error {
 func (m *Manager) restoreWorkerSubmissions() error {
 	m.gateMu.Lock()
 	defer m.gateMu.Unlock()
-	status, err := m.WorkerSubmissionsStatus()
+	status, err := m.workerSubmissionsStatusLocked()
 	if err != nil {
 		subtitle.ConfigureWorkerSubmissions(false)
 		return err
 	}
-	subtitle.ConfigureWorkerSubmissions(!m.workerControlUnavailable.Load() && status["configured_accepting"].(bool))
+	m.applyWorkerSubmissionsLocked(!m.pauseUnsaved && status["configured_accepting"].(bool))
 	return nil
 }
 

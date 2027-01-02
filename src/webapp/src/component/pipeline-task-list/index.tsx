@@ -118,6 +118,9 @@ const submissionNotices: Record<string, { title: string; hint: string; type: 'wa
   worker_submissions_paused: {
     title: '字幕提交已人工暂停', hint: '恢复提交后会自动继续，无需重试。', type: 'warning',
   },
+  worker_submissions_pause_unsaved: {
+    title: '字幕提交已暂停，但设置未保存', hint: '请重新保存停提设置。保存成功前不要重启服务，否则会恢复提交。', type: 'error',
+  },
   worker_submission_control_unavailable: {
     title: '字幕提交因故障中断', hint: '本机控制通道不可用，请查看服务日志，排除后重启服务。', type: 'error',
   },
@@ -643,7 +646,10 @@ class PipelineTaskList extends Component<object, PipelineTaskListState> {
           </Col>
           <Col span={12}>
             <Space direction="vertical" style={{ width: '100%' }}>
-              {task.error_message && (
+              {task.status === 'pending' && task.error_message && (
+                <Text type="secondary">{task.error_message}</Text>
+              )}
+              {task.status === 'failed' && task.error_message && (
                 <Alert
                   message="任务失败"
                   description={task.error_message}

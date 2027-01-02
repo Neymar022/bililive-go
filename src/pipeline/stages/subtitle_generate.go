@@ -328,7 +328,8 @@ func (s *SubtitleGenerateStage) Execute(ctx *pipeline.PipelineContext, input []p
 		}
 		response, err := subtitle.ProcessFileWithRetry(cfg.Subtitle.GetWorkerURL(), request, maxAttempts)
 		if err != nil {
-			if sessionRecording && (subtitle.IsWorkerRequestNotSent(err, request) || errors.Is(err, subtitle.ErrWorkerSubmissionsClosed)) {
+			admissionDenied := errors.Is(err, subtitle.ErrWorkerSubmissionsClosed)
+			if sessionRecording && (subtitle.IsWorkerRequestNotSent(err, request) || admissionDenied) {
 				if checkErr := checkUnsentRecordingCheckpoint(ctx, metadataPath, metadata, sourceRevision, &metadataRevision, request.CompletionV1); checkErr != nil {
 					return nil, checkErr
 				}
@@ -342,13 +343,13 @@ func (s *SubtitleGenerateStage) Execute(ctx *pipeline.PipelineContext, input []p
 					return nil, checkErr
 				}
 				if request.CompletionV1 != nil && ctx.CompletionNotSent != nil {
-					if e := ctx.CompletionNotSent(request.CompletionV1.RequestID); e != nil {
+					if e := ctx.CompletionNotSent(request.CompletionV1.RequestID, admissionDenied); e != nil {
 						return nil, e
 					}
 				}
 				return nil, pipeline.NewRetryLaterError(err, subtitleRetryLaterDelay())
 			}
-			if request.CompletionV1 == nil && subtitle.IsMacTranscriberUnavailable(err) {
+			if request.CompletionV1 == nil && (admissionDenied || subtitle.IsMacTranscriberUnavailable(err)) {
 				metadata.Status = subtitle.StatusQueued
 				metadata.LastError = err.Error()
 				metadata.RendererStatus = subtitle.StatusQueued

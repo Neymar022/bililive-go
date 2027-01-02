@@ -78,7 +78,7 @@ func NewRecordInfo(info *live.Info) RecordInfo {
 type PipelineContext struct {
 	SavedCompletions     func() ([]CompletionRef, error)
 	RegisterCompletion   func(CompletionRef) error
-	CompletionNotSent    func(string) error
+	CompletionNotSent    func(requestID string, admissionDenied bool) error
 	WithCompletionCommit func(*CompletionRef, string, func() error) error
 	TaskID               int64                  // 当前 pipeline 任务 ID
 	Ctx                  context.Context        // 取消控制
@@ -371,13 +371,18 @@ func (pt *PipelineTask) MarkCancelled() {
 
 // MarkDeferred 标记任务延后到指定时间继续执行。
 func (pt *PipelineTask) MarkDeferred(notBefore time.Time, stageIndex int, currentFiles []FileInfo) {
-	pt.Status = PipelineStatusPending
-	pt.StartedAt = nil
-	pt.CompletedAt = nil
 	if pt.NotBefore != nil && pt.NotBefore.After(notBefore) {
 		notBefore = *pt.NotBefore
 	}
 	pt.NotBefore = &notBefore
+	pt.markPending(stageIndex, currentFiles)
+}
+
+// markPending 原地等待，保留已有时间约束及其来源。
+func (pt *PipelineTask) markPending(stageIndex int, currentFiles []FileInfo) {
+	pt.Status = PipelineStatusPending
+	pt.StartedAt = nil
+	pt.CompletedAt = nil
 	pt.ErrorMessage = ""
 	pt.CurrentStage = stageIndex
 	pt.CurrentFiles = currentFiles

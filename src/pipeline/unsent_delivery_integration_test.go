@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -24,8 +25,16 @@ import (
 
 func unsentIntegrationFixture(t *testing.T) (*pipeline.SQLiteStore, *pipeline.PipelineTask, string, string) {
 	t.Helper()
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	t.Setenv("SUBTITLE_WORKER_URL", "http://"+listener.Addr().String())
+	require.NoError(t, listener.Close())
+	return newDeliveryTask(t, t.TempDir())
+}
+
+func newDeliveryTask(t *testing.T, root string) (*pipeline.SQLiteStore, *pipeline.PipelineTask, string, string) {
+	t.Helper()
 	ctx := context.Background()
-	root := t.TempDir()
 	cfg := configs.NewConfig()
 	cfg.Subtitle.Enabled = true
 	cfg.Subtitle.LibraryRoot = filepath.Join(root, "video")
@@ -36,10 +45,6 @@ func unsentIntegrationFixture(t *testing.T) (*pipeline.SQLiteStore, *pipeline.Pi
 	previous := configs.GetCurrentConfig()
 	configs.SetCurrentConfig(cfg)
 	t.Cleanup(func() { configs.SetCurrentConfig(previous) })
-	listener, err := net.Listen("tcp", "127.0.0.1:0")
-	require.NoError(t, err)
-	t.Setenv("SUBTITLE_WORKER_URL", "http://"+listener.Addr().String())
-	require.NoError(t, listener.Close())
 	database := filepath.Join(root, "pipeline.db")
 	store, err := pipeline.NewSQLiteStore(database)
 	require.NoError(t, err)
@@ -276,4 +281,52 @@ func TestUnsentDeliveryManagerFirst0200WindowDoesNotCallStage(t *testing.T) {
 		return nil
 	}))
 	require.Empty(t, metadata, "首次时段之前不得进入stage写checkpoint")
+}
+
+type pauseOnCapabilityCheck struct{ manager *pipeline.Manager }
+
+func (p pauseOnCapabilityCheck) RoundTrip(req *http.Request) (*http.Response, error) {
+	if req.Method != http.MethodGet || req.URL.Path != "/healthz" {
+		return nil, errors.New("非预期的请求")
+	}
+	if err := p.manager.SetWorkerSubmissions(false); err != nil {
+		return nil, err
+	}
+	body := `{"status":"ok","completion_v1":{"supported":true,"enabled":true,"schema":1,"identity_mode":"shared-root-relative-inode"}}`
+	return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(body))}, nil
+}
+
+func TestCompletionAdmissionPauseRefundsAttempt(t *testing.T) {
+	if !subtitle.WorkerCompletionSupported() {
+		t.Skip("当前平台不支持回执")
+	}
+	root, err := filepath.EvalSymlinks(t.TempDir())
+	require.NoError(t, err)
+	t.Setenv("SUBTITLE_COMPLETION_SHARED_ROOT", root)
+	t.Setenv("SUBTITLE_COMPLETION_SHARED_ROOT_ID", "test")
+	t.Setenv("BILILIVE_WORKER_COMPLETION_V1", "true")
+	t.Setenv("SUBTITLE_WORKER_URL", "http://isolated.invalid")
+	store, task, _, _ := newDeliveryTask(t, root)
+	m := unsentIntegrationManager(store)
+	previous := http.DefaultTransport
+	http.DefaultTransport = pauseOnCapabilityCheck{m}
+	defer func() {
+		m.Close(context.Background())
+		http.DefaultTransport = previous
+		subtitle.ConfigureWorkerSubmissions(true)
+	}()
+	require.NoError(t, m.SetWorkerSubmissions(true))
+	require.NoError(t, m.EnqueueTask(task))
+	require.Eventually(t, func() bool {
+		current, err := m.GetTask(task.ID)
+		return err == nil && current.Status == pipeline.PipelineStatusPending && current.ErrorMessage == subtitle.ErrWorkerSubmissionsClosed.Error()
+	}, 3*time.Second, 5*time.Millisecond)
+	got, err := m.GetTask(task.ID)
+	require.NoError(t, err)
+	require.NotNil(t, got.LibraryRecovery)
+	require.Len(t, got.LibraryRecovery.CompletionRefs, 1)
+	ref := got.LibraryRecovery.CompletionRefs[0]
+	require.Equal(t, "queued_unsent", ref.State)
+	require.Zero(t, ref.Attempts)
+	require.Len(t, got.StageResults, 1)
 }
